@@ -1,0 +1,357 @@
+#include "inspector.hpp"
+#include "llama.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <numeric>
+#include <sched.h>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <sys/resource.h>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using nm_llm::Mode;
+
+double us(Clock::time_point start) {
+    return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+}
+
+std::vector<std::string> split(const std::string & line, char delimiter) {
+    std::vector<std::string> result;
+    std::istringstream stream(line);
+    for (std::string value; std::getline(stream, value, delimiter);) result.push_back(value);
+    return result;
+}
+
+std::string unhex(const std::string & text) {
+    if (text.size() % 2) throw std::runtime_error("Invalid UTF-8 prompt encoding");
+    std::string result;
+    for (std::size_t at = 0; at < text.size(); at += 2) {
+        result.push_back(static_cast<char>(std::stoi(text.substr(at, 2), nullptr, 16)));
+    }
+    return result;
+}
+
+std::string hex(const std::string & text) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    for (const unsigned char value : text) {
+        result.push_back(digits[value >> 4U]);
+        result.push_back(digits[value & 15U]);
+    }
+    return result;
+}
+
+struct Request {
+    std::string id;
+    std::string task;
+    std::string condition;
+    int prefix;
+    int count;
+    std::string text;
+};
+
+Mode parse_mode(const std::string & name) {
+    const std::unordered_map<std::string, Mode> values{
+        {"stock", Mode::stock}, {"a8", Mode::a8}, {"fp32", Mode::fp32},
+        {"activation", Mode::activation}, {"adaptive", Mode::adaptive},
+        {"probe", Mode::probe}, {"parallel-probe", Mode::parallel_probe}};
+    return values.at(name);
+}
+
+std::vector<nm_llm::LayerPolicy> read_policy(const std::string & path, const std::vector<int> & layers) {
+    if (path.empty()) return {};
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open numeric policy");
+    std::vector<nm_llm::LayerPolicy> result;
+    for (std::string line; std::getline(input, line);) {
+        std::istringstream row(line);
+        nm_llm::LayerPolicy policy{};
+        if (!(row >> policy.layer >> policy.projection >> policy.peak_limit >> policy.residual_limit >>
+                  policy.normal_ratio >> policy.contended_ratio >> policy.enabled) ||
+            std::find(layers.begin(), layers.end(), policy.layer) == layers.end() ||
+            (policy.projection != 0 && policy.projection != 1) ||
+            !std::isfinite(policy.peak_limit) || policy.peak_limit < 0 ||
+            !std::isfinite(policy.residual_limit) || policy.residual_limit < 0 ||
+            !std::isfinite(policy.normal_ratio) || policy.normal_ratio < 0 ||
+            !std::isfinite(policy.contended_ratio) || policy.contended_ratio < 0 ||
+            std::any_of(result.begin(), result.end(), [&](const auto & old) {
+                return old.layer == policy.layer && old.projection == policy.projection;
+            })) {
+            throw std::runtime_error("Malformed or incompatible numeric policy");
+        }
+        result.push_back(policy);
+    }
+    if (result.size() != layers.size() * 2) throw std::runtime_error("Incomplete numeric policy");
+    return result;
+}
+
+std::vector<int> pin_cpus(int threads) {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed)) throw std::runtime_error("Cannot read CPU affinity");
+    std::vector<int> cpus;
+    for (int i = 0; i < CPU_SETSIZE && static_cast<int>(cpus.size()) < threads; ++i) {
+        if (CPU_ISSET(i, &allowed)) cpus.push_back(i);
+    }
+    if (static_cast<int>(cpus.size()) != threads) throw std::runtime_error("Insufficient available CPUs");
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    for (const int cpu : cpus) CPU_SET(cpu, &mask);
+    if (sched_setaffinity(0, sizeof(mask), &mask)) throw std::runtime_error("Cannot set CPU affinity");
+    return cpus;
+}
+
+class Competitors {
+public:
+    explicit Competitors(const std::vector<int> & cpus) : cpus_(cpus) {}
+    ~Competitors() { stop(); }
+    void start() {
+        active_.store(true);
+        for (std::size_t i = 0; i < std::max<std::size_t>(1, cpus_.size() / 2); ++i) {
+            workers_.emplace_back([this, cpu = cpus_[i]] {
+                cpu_set_t mask;
+                CPU_ZERO(&mask);
+                CPU_SET(cpu, &mask);
+                if (sched_setaffinity(0, sizeof(mask), &mask)) {
+                    failed_.store(true);
+                    return;
+                }
+                volatile uint64_t work = 1;
+                while (active_.load(std::memory_order_relaxed)) work = work * 1664525U + 1013904223U;
+            });
+        }
+    }
+    void stop() {
+        active_.store(false);
+        for (auto & thread : workers_) thread.join();
+        workers_.clear();
+    }
+    void check() const {
+        if (failed_.load()) throw std::runtime_error("Controlled contention worker affinity failed");
+    }
+private:
+    const std::vector<int> & cpus_;
+    std::atomic<bool> active_{false};
+    std::atomic<bool> failed_{false};
+    std::vector<std::thread> workers_;
+};
+
+std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::string & text) {
+    std::vector<llama_token> tokens(text.size() + 16);
+    auto n = llama_tokenize(vocab, text.data(), text.size(), tokens.data(), tokens.size(), true, false);
+    if (n < 0) {
+        tokens.resize(-n);
+        n = llama_tokenize(vocab, text.data(), text.size(), tokens.data(), tokens.size(), true, false);
+    }
+    if (n <= 0) throw std::runtime_error("Prompt tokenization failed");
+    tokens.resize(n);
+    if (tokens.size() == 1) {
+        const auto bos = llama_vocab_bos(vocab);
+        if (bos < 0) throw std::runtime_error("At least two prefill tokens are required");
+        tokens.insert(tokens.begin(), bos);
+    }
+    return tokens;
+}
+
+void forward(llama_context * ctx, llama_batch_ext * batch, const llama_token * tokens, int count, int first) {
+    llama_batch_ext_clear(batch);
+    for (int i = 0; i < count; ++i) {
+        const auto index = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        const llama_pos position = first + i;
+        if (index < 0 || !llama_batch_ext_set_pos(batch, index, &position)) {
+            throw std::runtime_error("Could not prepare a llama.cpp decode batch");
+        }
+    }
+    if (!llama_batch_ext_set_output_logits(batch, count - 1, true) ||
+        llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) {
+        throw std::runtime_error("llama.cpp decode failed");
+    }
+}
+
+double negative_log_likelihood(const float * logits, int size, llama_token expected) {
+    const auto maximum = *std::max_element(logits, logits + size);
+    double sum = 0;
+    for (int i = 0; i < size; ++i) sum += std::exp(double(logits[i]) - maximum);
+    const double result = std::log(sum) + double(maximum) - logits[expected];
+    if (!std::isfinite(result)) throw std::runtime_error("Nonfinite language-model loss");
+    return result;
+}
+
+void execute(const Request & request, std::vector<llama_token> tokens, llama_context * ctx,
+             const llama_vocab * vocab, const std::vector<int> & cpus, int layers) {
+    auto prefix = request.prefix > 0 ? std::min<int>(request.prefix, tokens.size()) : int(tokens.size());
+    const bool teacher = request.task == "trace" || request.task == "score";
+    if (request.task == "trace") prefix = std::min({128, prefix, int(tokens.size()) - request.count - 1});
+    if (prefix < 2 || prefix + request.count > int(llama_n_ctx(ctx)) ||
+        (teacher && prefix + request.count >= int(tokens.size()))) throw std::runtime_error("Invalid prefix, context, or continuation length");
+    Competitors load(cpus);
+    llama_memory_clear(llama_get_memory(ctx), true);
+    std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
+        llama_batch_ext_init(ctx), llama_batch_ext_free);
+    if (!batch) throw std::runtime_error("Could not allocate decode batch");
+    nm_llm::reset_case();
+    std::printf("case\t%s\t%s\t%d\n", request.id.c_str(), request.condition.c_str(), prefix);
+    if (request.condition == "contended") {
+        load.start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        load.check();
+    }
+    const auto prefill_start = Clock::now();
+    nm_llm::begin_token(-1);
+    for (int done = 0; done < prefix;) {
+        int chunk = std::min(512, prefix - done);
+        if (prefix - done - chunk == 1) --chunk;
+        forward(ctx, batch.get(), tokens.data() + done, chunk, done);
+        done += chunk;
+    }
+    const double prefill_us = us(prefill_start);
+    if (!nm_llm::ready(0)) throw std::runtime_error("Adaptive projections ran during prefill");
+    std::string generated;
+    std::vector<double> decode;
+    double nll = 0;
+    int scored = 0;
+    const int vocab_size = llama_vocab_n_tokens(vocab);
+    double ttft_us = prefill_us;
+    for (int at = 0; at < request.count; ++at) {
+        if (request.condition == "transition") {
+            if (at == request.count / 4) load.start();
+            if (at == request.count * 3 / 4) load.stop();
+        }
+        const auto start_step = Clock::now();
+        llama_token token;
+        if (teacher) {
+            token = tokens[prefix + at];
+        } else {
+            const auto * logits = llama_get_logits_ith(ctx, -1);
+            token = std::max_element(logits, logits + vocab_size) - logits;
+            if (at == 0) ttft_us += us(start_step);
+        }
+        if (request.task == "generate" && llama_vocab_is_eog(vocab, token)) break;
+        if (request.task == "generate") {
+            std::array<char, 1024> text{};
+            const auto n = llama_token_to_piece(vocab, token, text.data(), text.size(), 0, false);
+            if (n < 0) throw std::runtime_error("Token piece exceeds supported byte length");
+            generated.append(text.data(), n);
+        }
+        nm_llm::begin_token(at);
+        forward(ctx, batch.get(), &token, 1, prefix + at);
+        nm_llm::end_token();
+        decode.push_back(us(start_step));
+        if (!nm_llm::ready(layers)) throw std::runtime_error("Expected adaptive FFN projections were not executed");
+        if (teacher) {
+            nll += negative_log_likelihood(llama_get_logits_ith(ctx, -1), vocab_size, tokens[prefix + at + 1]);
+            ++scored;
+        }
+        if (request.task != "generate") nm_llm::report();
+    }
+    load.check();
+    load.stop();
+    const auto total = std::accumulate(decode.begin(), decode.end(), 0.0);
+    std::sort(decode.begin(), decode.end());
+    const auto percentile = [&](double q) {
+        return decode.empty() ? 0.0 : decode[static_cast<std::size_t>(std::ceil(q * decode.size())) - 1];
+    };
+    rusage resources{};
+    if (getrusage(RUSAGE_SELF, &resources)) throw std::runtime_error("Cannot read process peak memory");
+    std::printf("result\t%s\t%.9g\t%.9g\t%zu\t%.9g\t%.9g\t%.9g\t%ld\t%.9g\t%d\t%.12g\t%s\n",
+                request.id.c_str(), prefill_us, ttft_us, decode.size(), total, percentile(.5), percentile(.95),
+                resources.ru_maxrss * 1024L, nm_llm::monitor_us(), scored, nll, hex(generated).c_str());
+    std::fflush(stdout);
+}
+
+void process(const std::string & path, llama_context * ctx, const llama_vocab * vocab,
+             const std::vector<int> & cpus, int layers) {
+    std::ifstream requests(path);
+    if (!requests) throw std::runtime_error("Cannot open request file");
+    for (std::string line; std::getline(requests, line);) {
+        const auto fields = split(line, '\t');
+        if (fields.size() != 6) throw std::runtime_error("Invalid request row");
+        Request request{fields[0], fields[1], fields[2], std::stoi(fields[3]), std::stoi(fields[4]), unhex(fields[5])};
+        auto tokens = tokenize(vocab, request.text);
+        if (request.task == "corpus") {
+            const auto stride = request.prefix + request.count + 1;
+            const int count = std::min<int>(64, tokens.size() / stride);
+            if (count != 64) throw std::runtime_error("Corpus must contain 64 disjoint evaluation windows");
+            request.task = "score";
+            const auto corpus_id = request.id;
+            for (int win = 0; win < count; ++win) {
+                request.id = corpus_id + "-" + std::to_string(win);
+                const auto first = tokens.begin() + win * stride;
+                execute(request, {first, first + stride}, ctx, vocab, cpus, layers);
+            }
+        } else {
+            execute(request, std::move(tokens), ctx, vocab, cpus, layers);
+        }
+    }
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+    try {
+        if (argc == 2 && std::string(argv[1]) == "--self-test") {
+            nm_llm::configure(Mode::stock, {}, 1, {});
+            nm_llm::verify_kernels();
+            return 0;
+        }
+        std::unordered_map<std::string, std::string> options;
+        for (int i = 1; i < argc; i += 2) {
+            if (i + 1 == argc || !options.emplace(argv[i], argv[i + 1]).second)
+                throw std::runtime_error("Expected unique native argument/value pairs");
+        }
+        const int threads = std::stoi(options.at("--threads"));
+        const auto mode = parse_mode(options.at("--mode"));
+        auto cpus = pin_cpus(threads);
+        std::vector<int> layers;
+        for (const auto & value : split(options.at("--layers"), ',')) layers.push_back(std::stoi(value));
+        const auto policy = read_policy(options["--policy"], layers);
+        if ((mode == Mode::adaptive || mode == Mode::activation) && policy.empty())
+            throw std::runtime_error("Adaptive mode requires a complete frozen policy");
+        nm_llm::configure(mode, layers, threads, policy, options.at("--stress"));
+        struct MonitorGuard { ~MonitorGuard() { nm_llm::stop_monitor(); } } guard;
+        llama_backend_init();
+        auto params = llama_model_default_params();
+        params.n_gpu_layers = 0;
+        // Use ordinary CPU blocks for the custom operations. Both Q4_K variants read exactly these bytes.
+        params.use_extra_bufts = mode == Mode::stock;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(options.at("--model").c_str(), params), llama_model_free);
+        if (!model) throw std::runtime_error("Could not load selected GGUF model");
+        char architecture[64]{};
+        llama_model_meta_val_str(model.get(), "general.architecture", architecture, sizeof(architecture));
+        if (options.at("--arch") != architecture ||
+            llama_model_n_embd(model.get()) != std::stoi(options.at("--width")) ||
+            llama_model_n_layer(model.get()) != std::stoi(options.at("--depth"))) {
+            throw std::runtime_error("GGUF architecture, width, or layer count does not match catalog");
+        }
+        auto context_settings = llama_context_default_params();
+        context_settings.n_ctx = std::stoi(options.at("--context"));
+        context_settings.n_batch = 512;
+        context_settings.n_ubatch = 512;
+        context_settings.n_threads = threads;
+        context_settings.n_threads_batch = threads;
+        context_settings.type_k = GGML_TYPE_F16;
+        context_settings.type_v = GGML_TYPE_F16;
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), context_settings), llama_free);
+        if (!ctx) throw std::runtime_error("Could not allocate the selected model context");
+        process(options.at("--requests"), ctx.get(), llama_model_get_vocab(model.get()), cpus, layers.size());
+        return 0;
+    } catch (const std::exception & error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+}

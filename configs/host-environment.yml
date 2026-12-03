@@ -1,0 +1,11 @@
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - gcc_linux-64=13
+  - gxx_linux-64=13
+  - sysroot_linux-64=2.17
+  - cmake=3.29
+  - ninja=1.12
+  - mlir=22.1.8
+  - llvm-tools-22=22.1.8

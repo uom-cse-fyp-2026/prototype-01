@@ -1,0 +1,39 @@
+{
+  "llama_cpp": "8c447d583f5705723106cd989ea4c2e1019214f4",
+  "llama_archive_sha256": "fd700f69a1c0b15403d4caae5732b48927631b6c37a3905f3edc4da55775a871",
+  "models": {
+    "qwen3-4b": {
+      "repo": "Qwen/Qwen3-4B",
+      "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+      "architecture": "Qwen3ForCausalLM",
+      "gguf_architecture": "qwen3",
+      "hidden": 2560,
+      "intermediate": 9728,
+      "layers": 36,
+      "projections": [0, 12, 24, 35],
+      "tokenizer": ["tokenizer.json", "tokenizer_config.json"]
+    },
+    "qwen3-8b": {
+      "repo": "Qwen/Qwen3-8B",
+      "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+      "architecture": "Qwen3ForCausalLM",
+      "gguf_architecture": "qwen3",
+      "hidden": 4096,
+      "intermediate": 12288,
+      "layers": 36,
+      "projections": [0, 12, 24, 35],
+      "tokenizer": ["tokenizer.json", "tokenizer_config.json"]
+    },
+    "mistral-7b-v0.3": {
+      "repo": "mistralai/Mistral-7B-v0.3",
+      "revision": "caa1feb0e54d415e2df31207e5f4e273e33509b1",
+      "architecture": "MistralForCausalLM",
+      "gguf_architecture": "llama",
+      "hidden": 4096,
+      "intermediate": 14336,
+      "layers": 32,
+      "projections": [0, 10, 21, 31],
+      "tokenizer": ["tokenizer.json", "tokenizer_config.json", "tokenizer.model", "tokenizer.model.v3"]
+    }
+  }
+}

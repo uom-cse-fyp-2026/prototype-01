@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+NM_COMMAND_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$NM_COMMAND_ROOT/env.sh"
+exec "$NM_PYTHON" "$NM_COMMAND_ROOT/tools/nm_cli.py" "$@"
+

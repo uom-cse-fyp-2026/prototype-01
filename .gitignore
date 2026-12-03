@@ -1,0 +1,6 @@
+/.deps/
+/.nm/
+/build/
+/results/
+__pycache__/
+*.pyc
