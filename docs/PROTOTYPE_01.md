@@ -18,7 +18,9 @@ just test-llm
 
 The first experiment or generation for a model can download its checkpoint, convert it to BF16 GGUF, quantize its Q4 deployment, and calibrate a frozen policy. Build prefetches checkpoint files only. The model catalog pins the checkpoint revisions and the llama.cpp source. Model assets live under `.deps/`. They are managed independently from the compiled runner and stored outside Git. Large conversions are published atomically after validation.
 
-`just run` starts a detached tmux job. Use `just attach` to reconnect. Results go to `results/llm/<model>/<UTC timestamp>/`. Use `--results <existing directory>` to resume an interrupted campaign with the same model, CPU configuration, seed, and corpus. Use `--threads` and `--context` to choose a runtime profile. A full default campaign includes calibration, held-out activation replays, BF16-relative perplexity, and 540 timed generations. It is a long CPU job.
+`just build` and `just run` start tmux jobs and attach from an interactive SSH terminal. Inside an existing tmux session or without an interactive terminal, the new job starts detached. Press Ctrl+B then D to leave the pane while the job continues. Use `just attach`, `just status`, and `just logs` to follow it. With `--model`, build starts checkpoint prefetch alongside compilation once the download tooling is ready. Multiple checkpoints are fetched in order, with parallel shard downloads within each checkpoint. Check for a successful build before starting the experiment.
+
+Results go to `results/llm/<model>/<UTC timestamp>/`. Use `--results <existing directory>` to resume an interrupted campaign with the same model, CPU configuration, seed, and corpus. Use `--threads` and `--context` to choose a runtime profile. A full default campaign includes calibration, held-out activation replays, BF16-relative perplexity, and 540 timed generations. It is a long CPU job.
 
 ## Adaptive path
 

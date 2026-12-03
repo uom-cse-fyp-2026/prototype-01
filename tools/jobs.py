@@ -23,6 +23,7 @@ LATEST = CONTROL / "latest-job.json"
 SOCKET = "neurominds-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
 ALLOWED = {"setup", "llm-build", "llm-run"}
 JOB_LIMITS = ("JOBS", "NM_MODEL_DOWNLOAD_WORKERS")
+JOB_PATH_OVERRIDES = ("NM_PYTHON", "NM_LLVM_BIN", "NM_LLM_BUILD_DIR")
 ACTIVE = {"starting", "running", "stopping"}
 
 
@@ -109,14 +110,17 @@ def guard():
 
 
 def start(task, arguments, detached):
-    if task == "llm-run":
+    if task == "llm-build":
+        from llm_assets import parser as asset_parser
+        asset_parser().parse_args(["build", *arguments])
+    elif task == "llm-run":
         from llm_experiment import parser as experiment_parser
         experiment_parser().parse_args(["run", *arguments])
     if task not in ALLOWED:
         raise ValueError("unsupported background task: " + task)
     if not shutil.which("tmux"):
         raise RuntimeError("Install tmux on the VM: sudo apt-get install tmux")
-    build_environment = {}
+    build_environment = {name: os.environ[name] for name in JOB_PATH_OVERRIDES if os.environ.get(name)}
     for variable in JOB_LIMITS:
         if variable in os.environ:
             if not re.fullmatch(r"[1-9][0-9]*", os.environ[variable]):
@@ -187,9 +191,9 @@ def worker(job):
     write_json(directory / "state.json", state)
     command = ["bash", str(ROOT / "nm"), state["task"], *state["arguments"]]
     environment = os.environ.copy()
-    # A reused tmux server can retain its original environment. Apply the
-    # launcher's explicit resource limits from the job record instead of relying on it.
-    for variable in JOB_LIMITS:
+    # A reused tmux server can retain its original environment. Restore the
+    # resource limits and tool paths recorded for this job.
+    for variable in (*JOB_LIMITS, *JOB_PATH_OVERRIDES):
         if variable in state.get("build_environment", {}):
             environment[variable] = state["build_environment"][variable]
         else:

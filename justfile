@@ -12,13 +12,13 @@ doctor:
 setup:
     @/usr/bin/python3 tools/jobs.py start setup
 
-# Build the shared model runner; repeat --model to prefetch several checkpoints.
+# Build the shared model runner in tmux; repeat --model to prefetch checkpoints.
 build *args:
-    @bash ./nm llm-build "$@"
+    @/usr/bin/python3 tools/jobs.py start llm-build "$@"
 
 # Launch the full experiment for exactly one model in tmux.
 run *args:
-    @/usr/bin/python3 tools/jobs.py start --detach llm-run "$@"
+    @/usr/bin/python3 tools/jobs.py start llm-run "$@"
 
 # Generate with one selected model and its frozen adaptive policy.
 generate *args:

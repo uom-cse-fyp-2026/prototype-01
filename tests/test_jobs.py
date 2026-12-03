@@ -55,7 +55,9 @@ class JobControlTests(unittest.TestCase):
                     mock.patch.object(jobs, "JOBS", directory), mock.patch.object(jobs, "LATEST", control / "latest-job.json"), \
                     mock.patch.object(jobs.shutil, "which", return_value="/usr/bin/tmux"), \
                     mock.patch.object(jobs, "tmux") as tmux, \
-                    mock.patch.dict(os.environ, {"JOBS": "16", "NM_MODEL_DOWNLOAD_WORKERS": "5"}), \
+                    mock.patch.dict(os.environ, {
+                        "JOBS": "16", "NM_MODEL_DOWNLOAD_WORKERS": "5", "NM_LLVM_BIN": "/opt/LLVM tools/bin",
+                    }, clear=True), \
                     contextlib.redirect_stdout(io.StringIO()):
                 args = ["--model", "qwen3-8b", "--results", "two words; $(touch sentinel)"]
                 jobs.start("llm-run", args, True)
@@ -63,7 +65,7 @@ class JobControlTests(unittest.TestCase):
                 self.assertEqual(state["arguments"], args)
                 self.assertEqual(state["status"], "starting")
                 self.assertEqual(state["build_environment"], {
-                    "JOBS": "16", "NM_MODEL_DOWNLOAD_WORKERS": "5",
+                    "JOBS": "16", "NM_MODEL_DOWNLOAD_WORKERS": "5", "NM_LLVM_BIN": "/opt/LLVM tools/bin",
                 })
                 self.assertFalse((root / "sentinel").exists())
                 # Bootstrap Python may have an older unittest.mock: unpack
@@ -72,6 +74,23 @@ class JobControlTests(unittest.TestCase):
                 self.assertEqual(commands, ["new-session", "set-option", "respawn-pane"])
                 first_positional, _keywords = tmux.call_args_list[0]
                 self.assertEqual(first_positional[-1], "exec /bin/sleep 86400")
+
+    def test_build_and_run_attach_from_an_interactive_terminal(self):
+        for task in ("llm-build", "llm-run"):
+            with self.subTest(task=task), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with mock.patch.object(jobs, "ROOT", root), mock.patch.object(jobs, "CONTROL", root / ".nm"), \
+                        mock.patch.object(jobs, "JOBS", root / "jobs"), \
+                        mock.patch.object(jobs, "LATEST", root / ".nm/latest-job.json"), \
+                        mock.patch.object(jobs.shutil, "which", return_value="/usr/bin/tmux"), \
+                        mock.patch.object(jobs, "tmux"), mock.patch.object(jobs, "attach") as attach, \
+                        mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(io.StringIO()):
+                    with mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                            mock.patch.object(sys.stdout, "isatty", return_value=True):
+                        jobs.start(task, ["--model", "qwen3-4b"], False)
+                    _, state = jobs.read_state()
+                    attach.assert_called_once_with(state["id"])
+                    self.assertEqual(state["task"], task)
 
     def test_replacement_is_launched_before_old_session_is_killed(self):
         with tempfile.TemporaryDirectory() as tmp:
