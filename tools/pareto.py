@@ -91,6 +91,30 @@ for n, (s, a, u) in on_b.items():
     print(f"{n:20} {s:7.3f} {a:8.4f} {u:6.1%} {s*a:6.3f}  "
           f"{'no ' if dominated(n, on_b) else 'YES'}    {'YES' if a >= FLOOR else 'no '}{mark}")
 
+# How good is the decision? "unsafe" = 8-bit error above the 3% budget.
+import math
+def pearson(x, y):
+    mx, my = sum(x) / len(x), sum(y) / len(y)
+    sx = math.sqrt(sum((a - mx) ** 2 for a in x))
+    sy = math.sqrt(sum((b - my) ** 2 for b in y))
+    return sum((a - mx) * (b - my) for a, b in zip(x, y)) / (sx * sy) if sx and sy else float("nan")
+
+pred = [min(max(model[r["point"]][0] * r["res"] + model[r["point"]][1], 0.0), 1.0) for r in B]
+print(f"\nERROR PREDICTION on unseen prompts: correlation r = {pearson(pred, [r['err'] for r in B]):.3f}, "
+      f"mean absolute error = {sum(abs(p - r['err']) for p, r in zip(pred, B)) / len(B):.4f}")
+decisions = {"OLD guard": old_guard, best or "new": inspector(int(best.split('=')[1])) if best else None}
+print(f"{'decision':14} {'inputs':7} {'ops':>6} {'unsafe':>7} {'false-safe':>11} {'false-fallback':>15}")
+for name, choose in decisions.items():
+    if choose is None:
+        continue
+    for kind in ("clean", "spike", "mixed"):
+        rows = [r for r in B if r["name"] == kind]
+        unsafe = [r for r in rows if r["err"] > 0.03]
+        fs = sum(1 for r in unsafe if choose(r))
+        ff = sum(1 for r in rows if r["err"] <= 0.03 and not choose(r))
+        print(f"{name:14} {kind:7} {len(rows):6d} {len(unsafe):7d} {fs:11d} {ff:15d}")
+print("false-safe = used 8-bit although its error was above 3%; false-fallback = used FP32 although 8-bit was fine")
+
 # random mix of FP32 and A8 for comparison: does the inspector beat luck?
 s8, a8acc, _ = on_b["always A8"]
 mix = [(1 - p * (1 - a8acc), 1 / (p / s8 + (1 - p))) for p in [i / 50 for i in range(51)]]
