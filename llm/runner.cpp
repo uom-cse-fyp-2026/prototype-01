@@ -67,7 +67,8 @@ Mode parse_mode(const std::string & name) {
     const std::unordered_map<std::string, Mode> values{
         {"stock", Mode::stock}, {"a8", Mode::a8}, {"fp32", Mode::fp32},
         {"activation", Mode::activation}, {"adaptive", Mode::adaptive},
-        {"probe", Mode::probe}, {"parallel-probe", Mode::parallel_probe}};
+        {"probe", Mode::probe}, {"parallel-probe", Mode::parallel_probe},
+        {"scored", Mode::scored}};
     return values.at(name);
 }
 
@@ -95,6 +96,29 @@ std::vector<nm_llm::LayerPolicy> read_policy(const std::string & path, const std
         result.push_back(policy);
     }
     if (result.size() != layers.size() * 2) throw std::runtime_error("Incomplete numeric policy");
+    return result;
+}
+
+std::vector<nm_llm::ScoredPolicy> read_scored(const std::string & path, const std::vector<int> & layers) {
+    if (path.empty()) return {};
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open scored policy");
+    std::vector<nm_llm::ScoredPolicy> result;
+    for (std::string line; std::getline(input, line);) {
+        std::istringstream row(line);
+        nm_llm::ScoredPolicy item{};
+        if (!(row >> item.layer >> item.projection >> item.slope >> item.intercept >> item.k >>
+                  item.fast_normal >> item.slow_normal >> item.fast_contended >> item.slow_contended) ||
+            std::find(layers.begin(), layers.end(), item.layer) == layers.end() ||
+            (item.projection != 0 && item.projection != 1) || item.k < 0 ||
+            !std::isfinite(item.slope) || !std::isfinite(item.intercept) ||
+            !std::isfinite(item.fast_normal) || !std::isfinite(item.slow_normal) ||
+            !std::isfinite(item.fast_contended) || !std::isfinite(item.slow_contended)) {
+            throw std::runtime_error("Malformed or incompatible scored policy");
+        }
+        result.push_back(item);
+    }
+    if (result.size() != layers.size() * 2) throw std::runtime_error("Incomplete scored policy");
     return result;
 }
 
@@ -320,7 +344,10 @@ int main(int argc, char ** argv) {
         const auto policy = read_policy(options["--policy"], layers);
         if ((mode == Mode::adaptive || mode == Mode::activation) && policy.empty())
             throw std::runtime_error("Adaptive mode requires a complete frozen policy");
-        nm_llm::configure(mode, layers, threads, policy, options.at("--stress"));
+        const auto scored = read_scored(options["--scored-policy"], layers);
+        if (mode == Mode::scored && scored.empty())
+            throw std::runtime_error("Scored mode requires a scored policy");
+        nm_llm::configure(mode, layers, threads, policy, options.at("--stress"), scored);
         struct MonitorGuard { ~MonitorGuard() { nm_llm::stop_monitor(); } } guard;
         llama_backend_init();
         auto params = llama_model_default_params();

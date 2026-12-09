@@ -7,6 +7,22 @@ module {
     return %ok : i32
   }
 
+  // Score of the 8-bit path: fast * (1 - error)^k, compared with the FP32 path's score.
+  func.func @nm_p01_score(%fast: f64, %slow: f64, %error: f64, %k: index) -> i32 {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %unit = arith.constant 1.0 : f64
+    %keep = arith.subf %unit, %error : f64
+    %accuracy = scf.for %i = %zero to %k step %one iter_args(%acc = %unit) -> f64 {
+      %next = arith.mulf %acc, %keep : f64
+      scf.yield %next : f64
+    }
+    %score = arith.mulf %fast, %accuracy : f64
+    %better = arith.cmpf ogt, %score, %slow : f64
+    %result = arith.extui %better : i1 to i32
+    return %result : i32
+  }
+
   func.func @nm_p01_dot(%x: memref<?xf32>, %w: memref<?xf32>, %width: index) -> f32
       attributes { llvm.emit_c_interface } {
     %zero = arith.constant 0 : index
