@@ -102,7 +102,19 @@ def pearson(x, y):
 pred = [min(max(model[r["point"]][0] * r["res"] + model[r["point"]][1], 0.0), 1.0) for r in B]
 print(f"\nERROR PREDICTION on unseen prompts: correlation r = {pearson(pred, [r['err'] for r in B]):.3f}, "
       f"mean absolute error = {sum(abs(p - r['err']) for p, r in zip(pred, B)) / len(B):.4f}")
-decisions = {"OLD guard": old_guard, best or "new": inspector(int(best.split('=')[1])) if best else None}
+decisions = {"OLD guard": old_guard}
+if best:
+    decisions[best] = inspector(int(best.split("=")[1]))
+# the new k with at least the old guard's accuracy and the highest speed (same-accuracy comparison)
+old_s, old_a, _ = on_b["OLD guard (limits)"]
+same = [n for n in on_b if n.startswith("new") and on_b[n][1] >= old_a]
+if same:
+    matched = max(same, key=lambda n: on_b[n][0])
+    if matched != best:
+        decisions[matched] = inspector(int(matched.split("=")[1]))
+    print(f"\nSAME-ACCURACY COMPARISON: {matched} has accuracy {on_b[matched][1]:.4f} (old guard {old_a:.4f}) "
+          f"and speedup {on_b[matched][0]:.3f} (old guard {old_s:.3f}), "
+          f"{on_b[matched][0] / old_s - 1:+.1%} faster")
 print(f"{'decision':14} {'inputs':7} {'ops':>6} {'unsafe':>7} {'false-safe':>11} {'false-fallback':>15}")
 for name, choose in decisions.items():
     if choose is None:
