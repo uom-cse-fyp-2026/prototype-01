@@ -27,6 +27,8 @@ OP_FIELDS = ("token", "layer", "projection", "selected_a8", "hardware", "peak_rm
 MP_FIELDS = ("token", "layer", "projection", "precision", "hardware", "peak_rms", "weight_error",
              "activation_error", "joint_error", "prepare_us", "decision_us", "dispatch_us", "kernel_us",
              "switched", "resident_variant_bytes", "fallback", "predicted_error")
+MP_DECISION_FIELDS = ("previous_precision", "feature_us", "fallback_reason", "loaded_mask", "calibrated_mask",
+                      "eligible_mask", "unloaded_mask", "no_policy_mask", "out_of_range_mask", "error_budget_mask")
 RESULT_FIELDS = ("prefill_us", "ttft_us", "decode_steps", "decode_us", "step_p50_us", "step_p95_us",
                  "peak_rss_bytes", "monitor_us", "scored", "nll")
 
@@ -110,6 +112,8 @@ def native(args, directory, label, model_path, mode, requests, *, layers=None, s
                    "--threads", args.threads, "--context", args.context, "--stress", stress,
                    "--arch", config["gguf_architecture"], "--width", config["hidden"],
                    "--depth", config["layers"], "--layers", ",".join(map(str, layers))]
+        if config.get("all_layers") and layers == config["projections"]:
+            command.extend(["--all-layers", 1])
         if policy is not None:
             numeric = root / "policy.txt"
             with numeric.open("w", encoding="ascii") as stream:
@@ -158,11 +162,13 @@ def read_traces(path):
             elif kind == "op" and current is not None and len(row) == len(OP_FIELDS):
                 numbers = [int(value) for value in row[:5]] + [float(value) for value in row[5:]]
                 operations.append({**current, **dict(zip(OP_FIELDS, numbers))})
-            elif kind == "mp" and current is not None and len(row) == len(MP_FIELDS):
+            elif kind == "mp" and current is not None and len(row) in (len(MP_FIELDS), len(MP_FIELDS + MP_DECISION_FIELDS)):
                 values = [int(value) for value in row[:3]] + [row[3], int(row[4])]
                 values += [float(value) for value in row[5:13]]
                 values += [int(value) for value in row[13:16]] + [float(row[16])]
-                operations.append({**current, **dict(zip(MP_FIELDS, values))})
+                if len(row) > len(MP_FIELDS):
+                    values += [row[17], float(row[18]), row[19]] + [int(value) for value in row[20:]]
+                operations.append({**current, **dict(zip(MP_FIELDS + MP_DECISION_FIELDS, values))})
             elif kind == "result" and current is not None and len(row) == len(RESULT_FIELDS) + 2:
                 if current["case"] != row[0]:
                     raise ValueError(f"Mismatched native case in {path}")

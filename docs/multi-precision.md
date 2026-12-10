@@ -1,49 +1,75 @@
-# Multi-precision FFN experiment
+# Qwen3-0.6B all-layer FFN experiment
 
-The executor changes the gate and up projections in Qwen3-4B blocks 0, 12, 24 and 35 during single-token CPU decode. The Q4_K_M deployment remains the base model. Prefill, all other matrices, and the F16 key and value cache follow the existing runner. Legacy stock, FP32, INT8, guard and binary scored modes retain their existing kernels and policy formats.
+The executor adapts the gate and up projections of all 28 transformer blocks during single-token CPU decode. The catalog expands the all-layer selection to blocks 0 through 27. The same list drives Q4_K_M conversion, variant packing, graph dispatch, calibration, and evaluation. The native runner checks that each decode step executes exactly 56 projections, with one gate and one up projection per block. Prefill, attention, FFN down projections, normalization, embeddings, the output head, and the F16 key and value cache follow the existing llama.cpp path.
+
+The official checkpoint is Qwen/Qwen3-0.6B at revision `c1899de289a04d12100db370d81485cdf75e47ca`. It has 1024 hidden dimensions, 3072 FFN intermediate dimensions, 16 attention heads, 8 key/value heads, 128 dimensions per head, and tied BF16 token embeddings. Asset preparation checks the catalog against the pinned metadata and validates the Safetensors projection shapes and payload boundaries. [Official checkpoint configuration](https://huggingface.co/Qwen/Qwen3-0.6B/raw/c1899de289a04d12100db370d81485cdf75e47ca/config.json)
 
 ## Run on the Linux VM
 
-Run from the repository root on `multi-precision-executor`, after fetching your changes. Confirm the VM model and flags with `lscpu`. The runner requires x86-64 with AVX2, FMA, F16C and BMI2. The build disables AVX-512, VNNI and AMX. Plan for the checkpoint, BF16 and deployment GGUFs, a toolchain and temporary conversion files. For Qwen3-4B, reserving at least 25 GiB of free disk before setup is a practical starting point. Use the same thread count for both phases of any comparison.
+After these changes are committed and available on GitHub, switch to `All-layer-adaptation` from the Linux checkout. The runner requires x86-64 with AVX2, FMA, F16C and BMI2. The build disables AVX-512, VNNI and AMX. Plan for the checkpoint, BF16 and deployment GGUFs, a toolchain and temporary conversion files. Use the same thread count for calibration and evaluation.
 
 ```bash
+cd ~/prototype-01
+git fetch origin
+git switch All-layer-adaptation
+git pull --ff-only
 lscpu
 df -h .
 free -h
 just setup
-just build --model qwen3-4b
+just build --model qwen3-0.6b
 just test
 bash ./nm llm-multi validate
 ```
 
-`just setup` and `just build` run through tmux. Wait for each job to finish successfully before continuing. Use `just status` and `just logs` to inspect the job. The validation command builds no assets and runs the native self-test and tiny Qwen3 and Llama fixture tests.
+`just setup` and `just build` run through tmux. Wait for each job to finish successfully before continuing. Use `just status` and `just logs` to inspect the job. The `validate` command runs without model downloads. It checks all 21 kernels and exercises a synthetic Qwen3 decoder with 28 blocks, two projections per block, and explicit prefill and decode coverage checks.
 
 Run the quick profile in one command after validation.
 
 ```bash
-bash ./nm llm-multi quick --threads 8 --results results/llm-multi/qwen3-4b-quick
+bash ./nm llm-multi quick --model qwen3-0.6b --threads 8 \
+  --results results/llm-multi/qwen3-0.6b-quick
 ```
 
 The same stages can run individually.
 
 ```bash
-bash ./nm llm-multi prepare --model qwen3-4b
-bash ./nm llm-multi calibrate --model qwen3-4b --threads 8 --results results/llm-multi/qwen3-4b-quick
-bash ./nm llm-multi benchmark --model qwen3-4b --threads 8 --results results/llm-multi/qwen3-4b-quick
-bash ./nm llm-multi analyze --results results/llm-multi/qwen3-4b-quick
+bash ./nm llm-multi prepare --model qwen3-0.6b
+run=results/llm-multi/qwen3-0.6b-quick
+bash ./nm llm-multi validate-model --model qwen3-0.6b --threads 8 --results "$run"
+bash ./nm llm-multi calibrate --model qwen3-0.6b --threads 8 --results "$run"
+bash ./nm llm-multi benchmark --model qwen3-0.6b --threads 8 --results "$run"
+bash ./nm llm-multi analyze --results "$run"
 ```
 
 Run the extended profile with the separate results directory below.
 
 ```bash
-bash ./nm llm-multi full --threads 8 --results results/llm-multi/qwen3-4b-full
+bash ./nm llm-multi full --model qwen3-0.6b --threads 8 \
+  --results results/llm-multi/qwen3-0.6b-full
 ```
 
-The quick profile runs synthetic checks and a one-token model smoke test per precision before calibration. Calibration uses four fixed prompts with eight teacher-forced tokens each. Timing uses three disjoint held-out prompts with 12 tokens each, two repetitions, and idle and contended workloads. The full profile increases calibration and evaluation samples and adds transition workloads and held-out stress measurements. Both profiles use a discarded warm-up for timed full-model runs. The first run downloads and prepares assets. Later runs can resume with the same settings and results directory.
+The quick profile runs the synthetic checks and one-token checkpoint smoke tests for each precision and the multi-scored fallback before calibration. Checkpoint validation requires each of those tokens to execute all 56 projections. Calibration uses four prompts with eight teacher-forced tokens each in both idle and contended conditions. The quick profile also uses one of those prompts for each stress distribution. This gives each precision, projection, and hardware condition 32 distinct clean calibration inputs, above the minimum of 16. The full policy grid contains 2352 cells.
+
+Timing uses three disjoint held-out prompts with eight tokens each, two repetitions, and idle and contended workloads. The 25 timing modes cover stock, the original guard and binary scored inspectors, each of the 21 forced configurations, and multi-scored execution. The existing W4/AFP32 and W4/A8 paths appear once each among the forced results. The full profile uses larger samples, transition workloads, and held-out stress measurements. Both profiles discard a warm-up for each timing process. Progress prints completed batches, elapsed time, and a phase ETA based on newly measured batches. Resume with the same model, settings, binary, host, and results directory to reuse completed traces and published calibration policies.
 
 The default combined projection error budget is `--combined-error-budget 0.10`, an exploratory 10% relative L2 limit against original checkpoint weights. The legacy guard retains its existing 3% activation-only criterion. To change the experimental budget, supply the same value in calibration and benchmarking or use `quick` with a new output directory. `--risk-k` defaults to 10. `--variant-memory-mib` defaults to 1536 MiB and limits additional resident tensor payload. `--peak-memory-mib`, if supplied, is a separate post-run eligibility condition on process peak RSS.
 
-Qwen3-4B's eight original F32 projection matrices require 760 MiB of the resident variant budget for the adaptive fallback.
+## Memory for all 56 matrices
+
+Each matrix represents 3,145,728 original values. The payload sizes below follow the pinned GGML block layouts.
+
+| Format | Bytes per matrix | Total MiB | Additional variant payload |
+|---|---:|---:|---|
+| F32 | 12,582,912 | 672.000 | Yes, includes the required fallback |
+| Q8_0 | 3,342,336 | 178.500 | Yes |
+| Q6_K | 2,580,480 | 137.813 | Yes |
+| Q4_K | 1,769,472 | 94.500 | Reused from the deployment file |
+| Q3_K | 1,351,680 | 72.188 | Yes |
+| Q2_K | 1,032,192 | 55.125 | Yes |
+| **Additional total** | | **1,115.625** | **1,169,817,600 bytes** |
+
+The default **1536 MiB** additional residency budget covers all five sidecars. The all-layer adaptive run requires their complete tensor sets and fails on a missing or over-budget variant. The packing process holds at most 684 MiB of tensor payload at once, including one F32 input matrix. Export can stage about 1344 MiB of F32 payload on disk while the spool and reference GGUF coexist. Packing can stage about 1787.625 MiB across the reference GGUF and the five sidecars. These are payload estimates. The enclosing workspace also needs space for the checkpoint, conversion output, GGUF headers, and any cached assets. `weight-memory.json` records actual sidecar file sizes. Timed processes record peak RSS separately.
 
 ## Formats and arithmetic
 
@@ -70,6 +96,15 @@ ABF16 rounds activations to BF16, then widens them for the existing MLIR FP32 do
 
 Each projection probe forwards the clean W4/AFP32 output to keep the decoder trajectory identical across candidates. A separate graph node computes weight-only, activation-only and joint relative L2 errors against the original F32 path on the identical input. The denominator is floored at `1e-12`. Activation-only evaluation uses the exact layout selected for the candidate, including Q8_0 for W8. Clean, spike and mixed calibration observations fit distinct predictors indexed by layer, projection, precision and scheduler condition. The upper joint-error estimate adds the largest fitted underprediction seen during calibration. It is an empirical estimate with bounded feature coverage.
 
-The runtime shares peak-to-RMS and any common activation preparation between the two projections. It scores eligible candidates using `(1 - predicted_error)^k / predicted_microseconds`. Cost estimates include the timed kernel, full activation preparation and dispatch, plus observed inspection and a switching estimate. Calibration needs at least 16 distinct prompt/token observations per policy. The runner selects WFP32/AFP32 for stale or unavailable hardware or calibration, out-of-range features or no eligible candidate. It reserves that reference within the memory cap before optional variants. A missing or over-budget reference fails setup. In binary legacy modes the existing W4/AFP32 fallback still applies.
+The runtime shares peak-to-RMS and compatible activation preparation between the two projections. It scores each projection's eligible candidates independently using `(1 - predicted_error)^k / predicted_microseconds`. The estimate includes the timed kernel, activation preparation, dispatch, inspection, and switching costs. WFP32/AFP32 is the fallback when the scheduler reading is unavailable, memory pressure is high, or no candidate qualifies. The original guard and binary scored inspectors retain their W4/AFP32 fallback.
 
-The output directory contains raw native traces, policy JSON, `lscpu.txt`, and `summary.csv`, `summary.json` and `summary.md`. Summaries include decode throughput, held-out prompt perplexity, process RSS, extra weight storage, path selection frequency and timing breakdowns. Static and multi-precision adaptive eligibility use the same paired held-out trajectory. Legacy adaptive errors use a replay on those paired inputs. An additional audit measures errors and budget violations along the adaptive model's own trajectory. Both audits run separately from decode timing because the reference calculations affect throughput. Stock mode reports its model-level latency, memory and perplexity baseline. Each condition compares the adaptive result with the highest-throughput static configuration that passes the same error and memory limits.
+| Output | Purpose |
+|---|---|
+| `summary.md` | Human-readable comparison against the fastest eligible static configuration in each condition, with observed adaptive selections and transitions |
+| `summary.csv` and `summary.json` | Per-mode throughput, decode and projection latency, prefill, time to first token, controller overhead, numerical errors, RSS, and held-out prompt perplexity |
+| `adaptation.json` | Selection counts and percentages by precision, weight, activation, layer, projection, and sensed hardware, plus transition counts, candidate availability, rejections, fallback reasons, and adaptive trajectory audits |
+| `multi-policy.json` and `multi-policy.txt` | Policy grid coverage, missing calibration, policies above the quality budget across their feature range, and the native policy |
+| `weight-memory.json` and `variants.json` | Tensor payloads, measured sidecar file storage, staging estimates, and preparation identity |
+| `manifest.json`, `lscpu.txt`, and raw `.tsv` traces | Workload and hardware identity and per-decision observations |
+
+Static and multi-precision adaptive eligibility use the same paired held-out trajectory. Legacy adaptive errors use a replay on the paired inputs. The adaptive trajectory audit separately measures observed error-budget violations when the model forwards its own adaptive outputs. Both audits run outside throughput measurement because reference calculations add work. Inspect `adaptation.json` for zero transitions, limited eligibility, or concentrated fallback reasons. A run can complete with one selected precision. Teacher-forced time to first token is time to the first available logits. Held-out prompt perplexity is a separate model-quality metric, measured over the supplied prompt continuations.

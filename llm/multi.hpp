@@ -26,12 +26,14 @@ struct Options {
     int k;
     bool observe_error;
     bool paired_audit;
+    bool all_layers;
 };
 
 void configure(const Options & options, const std::vector<int> & layers);
 void list_precisions();
 void begin_token(int token);
 bool ready(int count);
+void require_coverage(int count);
 void report();
 void verify();
 void append_ffn(ggml_context * ctx, ggml_tensor * input, ggml_tensor * up, ggml_tensor * gate,

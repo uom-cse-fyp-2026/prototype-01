@@ -247,7 +247,7 @@ void execute(const Request & request, std::vector<llama_token> tokens, llama_con
         done += chunk;
     }
     const double prefill_us = us(prefill_start);
-    if (!nm_llm::ready(0)) throw std::runtime_error("Adaptive projections ran during prefill");
+    nm_llm::require_coverage(0);
     std::string generated;
     std::vector<double> decode;
     double nll = 0;
@@ -279,7 +279,7 @@ void execute(const Request & request, std::vector<llama_token> tokens, llama_con
         forward(ctx, batch.get(), &token, 1, prefix + at);
         nm_llm::end_token();
         decode.push_back(us(start_step));
-        if (!nm_llm::ready(layers)) throw std::runtime_error("Expected adaptive FFN projections were not executed");
+        nm_llm::require_coverage(layers);
         if (teacher) {
             nll += negative_log_likelihood(llama_get_logits_ith(ctx, -1), vocab_size, tokens[prefix + at + 1]);
             ++scored;
@@ -341,6 +341,10 @@ int main(int argc, char ** argv) {
             nm_llm::multi::list_precisions();
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--weight-layouts") {
+            nm_llm::multi::list_weight_layouts();
+            return 0;
+        }
         std::unordered_map<std::string, std::string> options;
         for (int i = 1; i < argc; i += 2) {
             if (i + 1 == argc || !options.emplace(argv[i], argv[i + 1]).second)
@@ -356,6 +360,16 @@ int main(int argc, char ** argv) {
             return 0;
         }
         const int threads = std::stoi(options.at("--threads"));
+        const auto depth = std::stoi(options.at("--depth"));
+        const bool all_layers = options["--all-layers"] == "1";
+        if (all_layers) {
+            if (depth < 1 || depth > nm_llm::multi::max_layers)
+                throw std::runtime_error("Invalid all-layer decoder depth");
+            std::vector<int> expected(depth);
+            std::iota(expected.begin(), expected.end(), 0);
+            if (layers != expected)
+                throw std::runtime_error("All-layer mode requires every layer from 0 to " + std::to_string(depth - 1));
+        }
         const auto mode = parse_mode(options.at("--mode"));
         auto cpus = pin_cpus(threads);
         const auto policy = read_policy(options["--policy"], layers);
@@ -383,7 +397,7 @@ int main(int argc, char ** argv) {
                 std::stoi(options.at("--width")), std::stoi(options.at("--ffn-width")), budget,
                 options.count("--combined-error-budget") ? std::stod(options.at("--combined-error-budget")) : .10,
                 options.count("--risk-k") ? std::stoi(options.at("--risk-k")) : 10,
-                options["--observe-error"] == "1", options["--paired-audit"] == "1"}, layers);
+                options["--observe-error"] == "1", options["--paired-audit"] == "1", all_layers}, layers);
         }
         llama_backend_init();
         auto params = llama_model_default_params();
@@ -397,7 +411,7 @@ int main(int argc, char ** argv) {
         llama_model_meta_val_str(model.get(), "general.architecture", architecture, sizeof(architecture));
         if (options.at("--arch") != architecture ||
             llama_model_n_embd(model.get()) != std::stoi(options.at("--width")) ||
-            llama_model_n_layer(model.get()) != std::stoi(options.at("--depth"))) {
+            llama_model_n_layer(model.get()) != depth) {
             throw std::runtime_error("GGUF architecture, width, or layer count does not match catalog");
         }
         auto context_settings = llama_context_default_params();

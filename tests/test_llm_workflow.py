@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -111,6 +112,89 @@ class MultiPrecisionPolicy(unittest.TestCase):
             self.assertEqual(len(calibration), profile["calibration_prompts"])
             self.assertEqual(len(evaluation), profile["evaluation_prompts"])
             self.assertFalse({row["id"] for row in calibration} & {row["id"] for row in evaluation})
+
+
+class AllLayerModel(unittest.TestCase):
+    model = assets.MODELS["qwen3-0.6b"]
+
+    def test_catalog_and_variant_memory(self):
+        self.assertEqual((self.model["layers"], self.model["hidden"], self.model["intermediate"]), (28, 1024, 3072))
+        self.assertEqual(self.model["projections"], list(range(28)))
+        self.assertTrue(self.model["all_layers"])
+        self.assertEqual(len(list(assets.projection_names(self.model))), 56)
+        self.assertEqual(multi.parser().parse_args(["quick"]).model, "qwen3-0.6b")
+        layouts = {
+            "wfp32": ("f32", 1, 4), "w8": ("q8_0", 32, 34), "w6": ("q6_K", 256, 210),
+            "w4": ("q4_K", 256, 144), "w3": ("q3_K", 256, 110), "w2": ("q2_K", 256, 84),
+        }
+        memory = multi.weight_memory(self.model, layouts)
+        self.assertEqual(memory["formats"]["wfp32"]["payload_bytes"], 672 * multi.MIB)
+        self.assertEqual(memory["additional_payload_bytes"], 1169817600)
+        self.assertLess(memory["additional_payload_bytes"], 1536 * multi.MIB)
+        deployment = {"assets": {"deployment-q4.gguf": {"sha256": "test-deployment"}}}
+        recipe = assets.variant_recipe("qwen3-0.6b", deployment)
+        self.assertEqual(recipe["layers"], list(range(28)))
+        self.assertEqual((recipe["hidden"], recipe["ffn"]), (1024, 3072))
+        self.assertNotEqual(recipe, assets.variant_recipe("qwen3-4b", deployment))
+
+    def test_snapshot_checks_checkpoint_metadata_and_every_projection(self):
+        model = {**self.model, "hidden": 8, "intermediate": 4}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(assets.MODELS, {"test-all": model}):
+            root = Path(directory)
+            config = {**model["checkpoint"], "architectures": [model["architecture"]],
+                      "hidden_size": 8, "intermediate_size": 4, "num_hidden_layers": 28}
+            (root / "config.json").write_text(json.dumps(config))
+            for filename in model["tokenizer"]:
+                (root / filename).write_bytes(b"fixture")
+            names = [name for name, _ in assets.projection_names(model)]
+
+            def write_file(selected):
+                data = {name: {"shape": [4, 8], "dtype": "BF16", "data_offsets": [i * 64, (i + 1) * 64]}
+                        for i, name in enumerate(selected)}
+                header = json.dumps(data).encode()
+                (root / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") +
+                                                         header + bytes(64 * len(selected)))
+
+            write_file(names)
+            assets.validate_snapshot(root, "test-all")
+            write_file(names[:-1])
+            with self.assertRaisesRegex(ValueError, r"layers\.27\.mlp\.gate_proj"):
+                assets.validate_snapshot(root, "test-all")
+            config["head_dim"] = 64
+            (root / "config.json").write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "head_dim"):
+                assets.validate_snapshot(root, "test-all")
+
+    def test_coverage_rejects_duplicate_missing_and_prefill_records(self):
+        args = SimpleNamespace(model="qwen3-0.6b")
+        cases = [{"case": "probe", "decode_steps": 2}]
+        ops = [{"case": "probe", "token": token, "layer": layer, "projection": projection}
+               for token in (0, 1) for layer in range(28) for projection in (0, 1)]
+        multi.verify_coverage(args, "probe", cases, ops)
+        with self.assertRaisesRegex(ValueError, "expected 56"):
+            multi.verify_coverage(args, "probe", cases, ops[:-1])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            multi.verify_coverage(args, "probe", cases, [*ops[:-1], ops[0]])
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            multi.verify_coverage(args, "probe", cases, [*ops, {**ops[0], "token": -1}])
+
+    def test_adaptation_tracks_each_precision_axis_and_fallback(self):
+        registry = ["wfp32-afp32", "w4-a8", "w4-a4"]
+        row = {"layer": 27, "projection": 1, "hardware": 0, "precision": "w4-a8",
+               "previous_precision": "-", "switched": 0, "fallback": 0, "fallback_reason": "none",
+               "loaded_mask": 7, "calibrated_mask": 7, "eligible_mask": 3, "unloaded_mask": 0,
+               "no_policy_mask": 0, "out_of_range_mask": 0, "error_budget_mask": 4}
+        rows = [row, {**row, "previous_precision": "w4-a8", "precision": "w4-a4", "switched": 1,
+                      "eligible_mask": 5, "error_budget_mask": 2},
+                {**row, "previous_precision": "w4-a4", "precision": "wfp32-afp32", "switched": 1,
+                 "fallback": 1, "fallback_reason": "hardware_unavailable", "hardware": -1,
+                 "calibrated_mask": 0, "eligible_mask": 0, "error_budget_mask": 0}]
+        result = multi.adaptation_metrics(rows, registry)
+        self.assertEqual(result["transition_counts"], {"precision": 2, "weight": 1, "activation": 2})
+        self.assertEqual(result["candidate_rejections"]["error_budget"], 2)
+        self.assertEqual(result["candidates_considered_histogram"], {"0": 1, "3": 2})
+        self.assertEqual(result["fallback_reasons"], {"hardware_unavailable": 1})
+        self.assertEqual(result["by_layer_projection"]["27.gate"]["counts"]["w4-a4"], 1)
 
 
 if __name__ == "__main__":

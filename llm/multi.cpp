@@ -203,26 +203,40 @@ struct Decision {
     int id = reference_id;
     double predicted = 0;
     bool fallback = true;
+    const char * reason = "no_eligible_candidate";
+    unsigned calibrated = 0, eligible = 0;
+    unsigned unloaded = 0, no_policy = 0, out_of_range = 0, error_budget = 0;
 };
+static_assert(precisions.size() <= 32);
 
 Decision select(const Policies & policies, const std::array<bool, precisions.size()> & available,
                 int hardware, double feature, double budget, int k, double inspection_us = 0,
                 int previous = -1, double transition_us = 0) {
-    if (hardware < 0 || hardware > 1) return {};
     Decision best;
+    if (hardware < 0 || hardware > 1) {
+        best.reason = hardware == 2 ? "low_memory" : "hardware_unavailable";
+        return best;
+    }
     double best_score = -1;
     for (std::size_t i = 0; i < policies.size(); ++i) {
+        const unsigned bit = 1U << i;
         const auto & policy = policies[i][hardware];
-        if (!available[i] || policy.samples < min_samples || feature < policy.low || feature > policy.high)
-            continue;
+        if (policy.samples >= min_samples) best.calibrated |= bit;
+        if (!available[i]) { best.unloaded |= bit; continue; }
+        if (policy.samples < min_samples) { best.no_policy |= bit; continue; }
+        if (feature < policy.low || feature > policy.high) { best.out_of_range |= bit; continue; }
         const auto error = policy.joint_upper(feature);
-        if (error > budget) continue;
+        if (error > budget) { best.error_budget |= bit; continue; }
+        best.eligible |= bit;
         // Reciprocal microseconds is proportional to speed against any common time reference.
         const double cost = policy.cost_us + inspection_us +
             (previous >= 0 && int(i) != previous ? transition_us : 0);
         const auto score = std::pow(1 - error, k) / cost;
         if (score > best_score) {
-            best = {static_cast<int>(i), error, false};
+            best.id = static_cast<int>(i);
+            best.predicted = error;
+            best.fallback = false;
+            best.reason = "none";
             best_score = score;
         }
     }
@@ -237,11 +251,12 @@ struct alignas(64) Stats {
 struct Layer {
     int id = 0, hardware = -1;
     bool prepared = false, deployment_checked = false;
-    bool projected[2]{};
+    int projected[2]{};
     bool transition[2]{};
     int previous[2]{-1, -1};
+    int previous_choice[2]{-1, -1};
     int workers[2]{};
-    double feature = 0, inspect_us = 0, prepare_us[2]{};
+    double feature = 0, feature_us = 0, inspect_us = 0, prepare_us[2]{};
     double steady_dispatch[2]{}, switched_dispatch[2]{};
     Decision choice[2]{};
     Policies policy[2]{};
@@ -253,6 +268,7 @@ struct Layer {
 struct Runtime {
     Options options;
     int forced = reference_id, token = 0;
+    unsigned loaded_mask = 0;
     WeightRegistry weights;
     std::array<std::unique_ptr<Layer>, max_layers> layers;
     std::array<bool, precisions.size()> available{};
@@ -339,6 +355,7 @@ void prepare(ggml_tensor * dst, int, int, void * userdata) {
         }
     }
     layer.feature = peak / std::max(std::sqrt(sum / width), norm_floor);
+    layer.feature_us = scored || probe ? elapsed(start) : 0;
     layer.hardware = scored ? nm_llm::sampled_hardware() : -1;
     const double inspection_cost = (layer.inspect_us > 0 ? layer.inspect_us : elapsed(start)) * .5;
     std::array<int, layout_count> uses{};
@@ -356,12 +373,13 @@ void prepare(ggml_tensor * dst, int, int, void * userdata) {
         layer.choice[p] = scored ? select(layer.policy[p], state.available, layer.hardware,
                                           layer.feature, state.options.error_budget, state.options.k,
                                           inspection_cost, layer.previous[p], transition_cost)
-                                 : Decision{state.forced, 0, false};
+                                 : Decision{state.forced, 0, false, "none"};
         const int id = layer.choice[p].id;
         const auto layout = state.layout[id];
         ++uses[index(layout)];
         expand[index(layout)] |= !integer_kernel(precisions[id]);
         layer.transition[p] = layer.previous[p] >= 0 && layer.previous[p] != id;
+        layer.previous_choice[p] = layer.previous[p];
         layer.previous[p] = id;
     }
     layer.inspect_us = elapsed(start);
@@ -392,7 +410,7 @@ void project(ggml_tensor * dst, int worker, int workers, void * userdata) {
     const auto & state = *runtime;
     if (state.options.mode == Mode::scored) nm_llm::register_worker(worker);
     if (worker == 0) {
-        layer.projected[projection] = true;
+        ++layer.projected[projection];
         layer.workers[projection] = workers;
     }
     const auto dispatch = Clock::now();
@@ -463,18 +481,24 @@ void evaluate(ggml_tensor * dst, int worker, int workers, void * userdata) {
     const bool forward_deployment = reference_trajectory &&
         (precision.weight != Weight::w4 || layout != Layout::raw || raw != clean);
     for (auto row = first; row < last; ++row) {
-        const double ref = floating_dot(fp32, nullptr, row, raw, scratch.data());
+        const double ref = precision.weight == Weight::fp32 && layout == Layout::raw ? joint_output[row] :
+            floating_dot(fp32, nullptr, row, raw, scratch.data());
         const double weight = precision.weight == Weight::fp32 ? ref :
             (layout == Layout::raw ? joint_output[row] : floating_dot(weights, unpack, row, raw, scratch.data()));
-        const double activation = layout == Layout::raw ? ref :
-            floating_dot(fp32, nullptr, row, floating, scratch.data());
+        const double activation = layout == Layout::raw ? ref : precision.weight == Weight::fp32 ?
+            joint_output[row] : floating_dot(fp32, nullptr, row, floating, scratch.data());
         const double joint = double(joint_output[row]) - ref;
         stats.reference += ref * ref;
         stats.weight_error += (weight - ref) * (weight - ref);
         stats.activation_error += (activation - ref) * (activation - ref);
         stats.joint_error += joint * joint;
-        output[row] = forward_deployment ? floating_dot(deployment, unpack_deployment, row, clean, scratch.data())
-                                         : joint_output[row];
+        if (!forward_deployment) {
+            output[row] = joint_output[row];
+        } else if (precision.weight == Weight::w4 && raw == clean) {
+            output[row] = static_cast<float>(weight);
+        } else {
+            output[row] = floating_dot(deployment, unpack_deployment, row, clean, scratch.data());
+        }
     }
 }
 
@@ -508,7 +532,8 @@ void configure(const Options & options, const std::vector<int> & layers) {
     for (std::size_t i = 0; i < weight_count; ++i) {
         const auto weight = static_cast<Weight>(i);
         if (weight == Weight::w4) continue;
-        const bool required = (weight == Weight::fp32 && needs_reference) || (!scored && weight == forced_weight);
+        const bool required = (scored && options.all_layers) || (weight == Weight::fp32 && needs_reference) ||
+                              (!scored && weight == forced_weight);
         bool calibrated = false;
         if (scored && !required) {
             for (const auto layer : layers) for (const auto & policies : next->layers[layer]->policy) {
@@ -541,6 +566,7 @@ void configure(const Options & options, const std::vector<int> & layers) {
         const auto & precision = precisions[i];
         next->layout[i] = activation_layout(precision);
         next->available[i] = loaded[static_cast<std::size_t>(precision.weight)];
+        if (next->available[i]) next->loaded_mask |= 1U << i;
         const auto type = weight_format(precision.weight).type;
         if ((type != GGML_TYPE_F32 && !ggml_get_type_traits(type)->to_float) ||
             (integer_kernel(precision) && !ggml_get_type_traits_cpu(type)->vec_dot)) {
@@ -573,9 +599,32 @@ void begin_token(int token) {
 }
 
 bool ready(int count) {
-    return std::count_if(runtime->layers.begin(), runtime->layers.end(), [](const auto & layer) {
-        return layer && layer->prepared && layer->projected[0] && layer->projected[1];
-    }) == count;
+    int complete = 0;
+    for (const auto & layer : runtime->layers) if (layer) {
+        if (count == 0) {
+            if (layer->prepared || layer->projected[0] || layer->projected[1]) return false;
+        } else {
+            if (!layer->prepared || layer->projected[0] != 1 || layer->projected[1] != 1) return false;
+            ++complete;
+        }
+    }
+    return complete == count;
+}
+
+void require_coverage(int count) {
+    if (ready(count)) return;
+    std::string details;
+    int executed = 0;
+    for (const auto & layer : runtime->layers) if (layer) {
+        executed += layer->projected[0] + layer->projected[1];
+        const int expected = count > 0 ? 1 : 0;
+        if (layer->projected[0] != expected || layer->projected[1] != expected ||
+            layer->prepared != (count > 0))
+            details += " layer " + std::to_string(layer->id) + " (up=" +
+                std::to_string(layer->projected[0]) + ", gate=" + std::to_string(layer->projected[1]) + ")";
+    }
+    throw std::runtime_error("FFN token " + std::to_string(runtime->token) + " expected " +
+        std::to_string(count * 2) + " projections, executed " + std::to_string(executed) + details);
 }
 
 void report() {
@@ -595,11 +644,16 @@ void report() {
             const double norm = std::max(std::sqrt(sum.reference), norm_floor);
             const auto error = [&](double value) { return observed ? std::sqrt(value) / norm : -1; };
             const auto & choice = layer->choice[p];
-            std::printf("mp\t%d\t%d\t%d\t%s\t%d\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%d\t%zu\t%d\t%.9g\n",
+            const auto previous = layer->previous_choice[p];
+            std::printf("mp\t%d\t%d\t%d\t%s\t%d\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%d\t%zu\t%d\t%.9g"
+                        "\t%s\t%.9g\t%s\t%u\t%u\t%u\t%u\t%u\t%u\t%u\n",
                         runtime->token, layer->id, p, precisions[choice.id].name, layer->hardware, layer->feature,
                         error(sum.weight_error), error(sum.activation_error), error(sum.joint_error),
                         layer->prepare_us[p], layer->inspect_us * .5, sum.dispatch_us, sum.kernel_us,
-                        layer->transition[p], runtime->weights.bytes(), choice.fallback, choice.predicted);
+                        layer->transition[p], runtime->weights.bytes(), choice.fallback, choice.predicted,
+                        previous < 0 ? "-" : precisions[previous].name, layer->feature_us * .5, choice.reason,
+                        runtime->loaded_mask, choice.calibrated, choice.eligible, choice.unloaded,
+                        choice.no_policy, choice.out_of_range, choice.error_budget);
         }
     }
 }
@@ -612,6 +666,9 @@ void append_ffn(ggml_context * ctx, ggml_tensor * input, ggml_tensor * up, ggml_
     if (!up || !gate || input->type != GGML_TYPE_F32 || input->ne[0] != options.width || !ggml_is_contiguous(input))
         invalid("expected one contiguous F32 input and both Q4_K projections");
     try {
+        if (options.all_layers && (projection_tensor_name(layer, 0) != ggml_get_name(up) ||
+                                   projection_tensor_name(layer, 1) != ggml_get_name(gate)))
+            throw std::runtime_error("unexpected gate/up tensor identity in layer " + std::to_string(layer));
         deployment_matrix(*up, options.width, options.rows);
         deployment_matrix(*gate, options.width, options.rows);
     } catch (const std::runtime_error & error) {

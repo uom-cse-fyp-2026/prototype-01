@@ -427,7 +427,10 @@ void begin_token(int token) {
         return;
     }
     token_index = token;
-    for (auto & layer : layers) if (layer) layer->prepared = false;
+    for (auto & layer : layers) if (layer) {
+        layer->prepared = false;
+        layer->invoked[0] = layer->invoked[1] = false;
+    }
 }
 
 void end_token() {
@@ -439,9 +442,23 @@ bool ready(int count) {
     if (multi_mode()) return multi::ready(count);
     int found = 0;
     for (const auto & state : layers) {
-        if (state && state->prepared && state->invoked[0] && state->invoked[1]) ++found;
+        if (!state) continue;
+        if (count == 0) {
+            if (state->prepared || state->invoked[0] || state->invoked[1]) return false;
+        } else {
+            if (!state->prepared || !state->invoked[0] || !state->invoked[1]) return false;
+            ++found;
+        }
     }
     return found == count;
+}
+
+void require_coverage(int count) {
+    if (multi_mode()) {
+        multi::require_coverage(count);
+    } else if (!ready(count)) {
+        throw std::runtime_error("FFN coverage mismatch, expected " + std::to_string(count * 2) + " projections");
+    }
 }
 
 void report() {

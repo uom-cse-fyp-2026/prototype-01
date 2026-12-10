@@ -2,6 +2,31 @@
   "llama_cpp": "8c447d583f5705723106cd989ea4c2e1019214f4",
   "llama_archive_sha256": "fd700f69a1c0b15403d4caae5732b48927631b6c37a3905f3edc4da55775a871",
   "models": {
+    "qwen3-0.6b": {
+      "repo": "Qwen/Qwen3-0.6B",
+      "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+      "architecture": "Qwen3ForCausalLM",
+      "gguf_architecture": "qwen3",
+      "hidden": 1024,
+      "intermediate": 3072,
+      "layers": 28,
+      "projections": "all",
+      "tokenizer": ["tokenizer.json", "tokenizer_config.json"],
+      "checkpoint": {
+        "model_type": "qwen3",
+        "hidden_act": "silu",
+        "head_dim": 128,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "attention_bias": false,
+        "tie_word_embeddings": true,
+        "vocab_size": 151936,
+        "max_position_embeddings": 40960,
+        "rope_theta": 1000000,
+        "rms_norm_eps": 0.000001,
+        "torch_dtype": "bfloat16"
+      }
+    },
     "qwen3-4b": {
       "repo": "Qwen/Qwen3-4B",
       "revision": "1cfa9a7208912126459214e8b04321603b3df60c",

@@ -3,6 +3,7 @@
 
 import argparse
 from array import array
+from collections import defaultdict
 import math
 import os
 from pathlib import Path
@@ -36,14 +37,14 @@ def value(kind, v):
     return struct.pack({4: "<I", 5: "<i", 6: "<f", 7: "<?"}[kind], v)
 
 
-def metadata(arch):
+def metadata(arch, depth):
     return [
         ("general.architecture", 8, arch),
         ("general.name", 8, f"NeuroMinds synthetic {arch} graph"),
         ("general.file_type", 4, 0),
         (f"{arch}.context_length", 4, 512),
         (f"{arch}.embedding_length", 4, WIDTH),
-        (f"{arch}.block_count", 4, 1),
+        (f"{arch}.block_count", 4, depth),
         (f"{arch}.feed_forward_length", 4, FFN),
         (f"{arch}.attention.head_count", 4, 4),
         (f"{arch}.attention.head_count_kv", 4, 4),
@@ -60,37 +61,40 @@ def metadata(arch):
     ]
 
 
-def tensor_shapes(arch):
+def tensor_shapes(arch, depth):
     dims = {
         "token_embd.weight": (WIDTH, len(TOKENS)),
         "output_norm.weight": (WIDTH,),
         "output.weight": (WIDTH, len(TOKENS)),
-        "blk.0.attn_norm.weight": (WIDTH,),
-        "blk.0.attn_q.weight": (WIDTH, WIDTH),
-        "blk.0.attn_k.weight": (WIDTH, WIDTH),
-        "blk.0.attn_v.weight": (WIDTH, WIDTH),
-        "blk.0.attn_output.weight": (WIDTH, WIDTH),
-        "blk.0.ffn_norm.weight": (WIDTH,),
-        "blk.0.ffn_gate.weight": (WIDTH, FFN),
-        "blk.0.ffn_up.weight": (WIDTH, FFN),
-        "blk.0.ffn_down.weight": (FFN, WIDTH),
+    }
+    block = {
+        "attn_norm.weight": (WIDTH,),
+        "attn_q.weight": (WIDTH, WIDTH),
+        "attn_k.weight": (WIDTH, WIDTH),
+        "attn_v.weight": (WIDTH, WIDTH),
+        "attn_output.weight": (WIDTH, WIDTH),
+        "ffn_norm.weight": (WIDTH,),
+        "ffn_gate.weight": (WIDTH, FFN),
+        "ffn_up.weight": (WIDTH, FFN),
+        "ffn_down.weight": (FFN, WIDTH),
     }
     if arch == "qwen3":
-        dims["blk.0.attn_q_norm.weight"] = (64,)
-        dims["blk.0.attn_k_norm.weight"] = (64,)
+        block["attn_q_norm.weight"] = (64,)
+        block["attn_k_norm.weight"] = (64,)
+    dims.update({f"blk.{layer}.{name}": shape for layer in range(depth) for name, shape in block.items()})
     return dims
 
 
-def write_fixture(path, arch):
+def write_fixture(path, arch, depth=1):
     rng = random.Random(41)
     info, weights = {}, bytearray()
-    for name, dims in tensor_shapes(arch).items():
+    for name, dims in tensor_shapes(arch, depth).items():
         count = dims[0] * (dims[1] if len(dims) == 2 else 1)
         data = array("f", ((1.0 if len(dims) == 1 else rng.uniform(-.08, .08)) for _ in range(count)))
         info[name] = (dims, len(weights))
         weights += data.tobytes()
         weights += bytes(-len(weights) % 32)
-    attrs = metadata(arch)
+    attrs = metadata(arch, depth)
     header = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(info), len(attrs)))
     for name, kind, item in attrs:
         header += string(name) + struct.pack("<I", kind) + value(kind, item)
@@ -225,6 +229,57 @@ def verify_multi(binary, source, deployment, folder, arch):
     print("qwen3: all 21 forced and paired-probe paths, legacy equality, variant loading and fallback verified")
 
 
+def verify_all_layers(binary, quantizer):
+    config = experiment.MODELS["qwen3-0.6b"]
+    depth, layers = config["layers"], config["projections"]
+    assert layers == list(range(28))
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        source, deployment = folder / "reference.gguf", folder / "deployment.gguf"
+        input_path, output = folder / "requests.tsv", folder / "output.tsv"
+        write_fixture(source, "qwen3", depth)
+        subprocess.run([quantizer, "--tensor-type", r"^blk\.[0-9]+\.ffn_(gate|up)\.weight$=q4_k",
+                        source, deployment, "Q4_K_M", "1"], check=True, capture_output=True)
+        layer_args = ["--layers", ",".join(map(str, layers))]
+        shapes = ["--width", str(WIDTH), "--ffn-width", str(FFN)]
+        variants = ["--variant-dir", str(folder), "--variant-id", "all-layer-fixture"]
+        subprocess.run([binary, "--pack-variants", str(source), *shapes, *layer_args, *variants],
+                       check=True, capture_output=True)
+        request = experiment.request("all-layers", "The complete synthetic decoder exercises every gate and up projection.",
+                                     tokens=2)
+        input_path.write_text("\t".join(map(str, request)) + "\n")
+        base = [binary, "--model", str(deployment), "--requests", str(input_path),
+                "--threads", str(min(2, len(os.sched_getaffinity(0)))), "--context", "512", "--stress", "clean",
+                "--arch", "qwen3", "--depth", str(depth), "--all-layers", "1", *shapes]
+        required = {(layer, projection) for layer in layers for projection in range(2)}
+        registry = subprocess.check_output([binary, "--list-precisions"], text=True).splitlines()
+        modes = [("stock", []), ("multi-scored", [*variants, "--variant-memory-mib", "1536"])]
+        modes.extend(("multi-forced", [*variants, "--precision", row.split("\t")[0]]) for row in registry)
+        for mode, options in modes:
+            result = subprocess.run([*base, *layer_args, "--mode", mode, *options], capture_output=True, text=True)
+            if result.returncode:
+                raise RuntimeError(result.stderr)
+            output.write_text(result.stdout)
+            cases, operations = experiment.read_traces(output)
+            assert len(cases) == 1 and cases[0]["decode_steps"] == 2
+            seen = defaultdict(set)
+            for row in operations:
+                key = (row["layer"], row["projection"])
+                assert key not in seen[row["token"]]
+                seen[row["token"]].add(key)
+            assert seen == ({} if mode == "stock" else {0: required, 1: required})
+            if mode == "multi-scored":
+                assert {row["loaded_mask"].bit_count() for row in operations} == {21}
+                assert all(row["precision"] == "wfp32-afp32" and row["fallback"] for row in operations)
+        insufficient = subprocess.run([*base, *layer_args, "--mode", "multi-scored", *variants,
+                                       "--variant-memory-mib", "30"], capture_output=True, text=True)
+        assert insufficient.returncode and "memory budget" in insufficient.stderr
+        incomplete = subprocess.run([*base, "--layers", ",".join(map(str, layers[:-1])), "--mode", "stock"],
+                                    capture_output=True, text=True)
+        assert incomplete.returncode and "requires every layer" in incomplete.stderr
+    print("qwen3 28-block fixture: 56 projections per token across all 21 forced precisions and multi-scored mode")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
@@ -233,3 +288,4 @@ if __name__ == "__main__":
     subprocess.run([binary, "--self-test"], check=True)
     for arch in ("qwen3", "llama"):
         verify(binary, quantizer, arch)
+    verify_all_layers(binary, quantizer)

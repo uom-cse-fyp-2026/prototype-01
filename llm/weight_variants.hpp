@@ -23,6 +23,8 @@ struct WeightFormat {
 };
 
 const WeightFormat & weight_format(Weight weight);
+std::string projection_tensor_name(int layer, int projection);
+void list_weight_layouts();
 
 struct Matrix {
     ggml_type type = GGML_TYPE_COUNT;

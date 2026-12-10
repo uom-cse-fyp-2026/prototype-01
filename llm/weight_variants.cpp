@@ -2,6 +2,7 @@
 
 #include "gguf.h"
 
+#include <cstdio>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -20,10 +21,6 @@ constexpr const char * precision_key = "nm.variant.precision";
 
 using Gguf = std::unique_ptr<gguf_context, decltype(&gguf_free)>;
 using Ggml = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
-
-std::string tensor_name(int layer, int projection) {
-    return "blk." + std::to_string(layer) + (projection == 0 ? ".ffn_up.weight" : ".ffn_gate.weight");
-}
 
 std::filesystem::path asset_path(const std::filesystem::path & directory, Weight weight) {
     return directory / (std::string(weight_format(weight).name) + ".gguf");
@@ -100,6 +97,16 @@ const WeightFormat & weight_format(Weight weight) {
     return formats.at(static_cast<std::size_t>(weight));
 }
 
+std::string projection_tensor_name(int layer, int projection) {
+    return "blk." + std::to_string(layer) + (projection == 0 ? ".ffn_up.weight" : ".ffn_gate.weight");
+}
+
+void list_weight_layouts() {
+    for (const auto & format : formats)
+        std::printf("%s\t%s\t%lld\t%zu\n", format.name, ggml_type_name(format.type),
+                    static_cast<long long>(ggml_blck_size(format.type)), ggml_type_size(format.type));
+}
+
 Matrix deployment_matrix(const ggml_tensor & tensor, int width, int rows) {
     return describe(tensor, GGML_TYPE_Q4_K, width, rows);
 }
@@ -118,7 +125,7 @@ bool WeightRegistry::load(const std::filesystem::path & directory, const std::st
     LayerWeights entries{};
     for (const int layer : layers) {
         for (int p = 0; p < 2; ++p) {
-            const auto name = tensor_name(layer, p);
+            const auto name = projection_tensor_name(layer, p);
             auto & entry = entries.at(layer)[p];
             entry.matrix = input.matrix(name, type, width, rows);
             entry.storage.resize(size);
@@ -170,7 +177,7 @@ void pack_variants(const std::filesystem::path & source, const std::filesystem::
         if (!pack && format.type != GGML_TYPE_F32) throw std::runtime_error("Missing GGML weight quantizer");
         for (const auto layer : layers) {
             for (int p = 0; p < 2; ++p) {
-                const auto name = tensor_name(layer, p);
+                const auto name = projection_tensor_name(layer, p);
                 auto * tensor = ggml_new_tensor_2d(tensors.get(), format.type, width, rows);
                 ggml_set_name(tensor, name.c_str());
                 const auto matrix = input.matrix(name, GGML_TYPE_F32, width, rows);

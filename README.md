@@ -1,14 +1,14 @@
 # NeuroMinds Prototype 01
 
-A CPU inference prototype that chooses activation precision for selected transformer projections during decoding. Build once and select Qwen3-4B, Qwen3-8B, or Mistral-7B-v0.3 for each experiment.
+A CPU inference prototype that chooses weight and activation precision for the gate and up projections of every Qwen3-0.6B block during decoding.
 
 ```bash
 just setup
-just build --model qwen3-4b --model qwen3-8b
-just run --model mistral-7b-v0.3
-just generate --model qwen3-8b --prompt 'Explain activation quantization.'
+just build --model qwen3-0.6b
+bash ./nm llm-multi validate
+bash ./nm llm-multi quick --threads 8 --results results/llm-multi/qwen3-0.6b-quick
 ```
 
 See the [Ubuntu workflow and experiment design](docs/PROTOTYPE_01.md) for setup alternatives, job control, benchmarks, and tests.
 
-See the [multi-precision experiment](docs/multi-precision.md) for the Qwen3-4B precision matrix, Linux validation, and quick and full benchmark commands.
+See the [multi-precision experiment](docs/multi-precision.md) for the all-layer workflow, variant memory, Linux validation, and report fields.

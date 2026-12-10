@@ -47,6 +47,7 @@ void reset_case();
 double monitor_us();
 void stop_monitor();
 bool ready(int layers);
+void require_coverage(int layers);
 void verify_kernels();
 float dot_fp32(const float * input, const float * weights, int width);
 int sampled_hardware();

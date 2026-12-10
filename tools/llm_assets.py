@@ -18,11 +18,55 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = json.loads((ROOT / "configs/llm-models.json").read_text(encoding="utf-8"))
-MODELS = CATALOG["models"]
+MODELS = {
+    alias: {**model, "all_layers": model["projections"] == "all",
+            "projections": list(range(model["layers"])) if model["projections"] == "all" else model["projections"]}
+    for alias, model in CATALOG["models"].items()
+}
 DEPS = ROOT / ".deps"
 BUILD = ROOT / os.environ.get("NM_LLM_BUILD_DIR", "build/llm")
 BINARY = BUILD / "bin/nm-llm"
 WEIGHT_VARIANTS = ("wfp32", "w8", "w6", "w3", "w2")
+
+
+def projection_names(model):
+    for layer in model["projections"]:
+        for projection in ("up", "gate"):
+            yield f"model.layers.{layer}.mlp.{projection}_proj.weight", f"blk.{layer}.ffn_{projection}.weight"
+
+
+def validate_safetensors(path, model):
+    remaining = {name for name, _ in projection_names(model)}
+    for name in weight_files(path):
+        file = path / name
+        with file.open("rb") as stream:
+            length = int.from_bytes(stream.read(8), "little")
+            payload_size = file.stat().st_size - 8 - length
+            if not 0 < length <= 100_000_000 or payload_size <= 0:
+                raise ValueError(f"Invalid Safetensors header length in {name}")
+            headers = json.loads(stream.read(length))
+        spans = []
+        for tensor, info in headers.items():
+            if tensor == "__metadata__":
+                continue
+            first, last = info["data_offsets"]
+            if not 0 <= first <= last <= payload_size:
+                raise ValueError(f"Invalid Safetensors offset for {tensor} in {name}")
+            spans.append((first, last))
+            if tensor in remaining:
+                shape = [model["intermediate"], model["hidden"]]
+                if info["shape"] != shape or info["dtype"] != "BF16" or last - first != 2 * shape[0] * shape[1]:
+                    raise ValueError(f"Incompatible checkpoint projection {tensor}")
+                remaining.remove(tensor)
+        end = 0
+        for first, last in sorted(spans):
+            if first != end:
+                raise ValueError(f"Noncontiguous tensor data in {name}")
+            end = last
+        if end != payload_size:
+            raise ValueError(f"Incomplete Safetensors payload in {name}")
+    if remaining:
+        raise ValueError(f"Missing checkpoint projections: {', '.join(sorted(remaining))}")
 
 
 def log(message):
@@ -172,6 +216,11 @@ def validate_snapshot(path, alias):
         file = path / name
         if not file.is_file() or file.stat().st_size == 0:
             raise FileNotFoundError(f"Missing {alias} asset: {name}")
+    if "checkpoint" in model:
+        differences = [key for key, expected in model["checkpoint"].items() if config.get(key) != expected]
+        if differences:
+            raise ValueError(f"{alias} checkpoint disagrees with catalog: {', '.join(differences)}")
+        validate_safetensors(path, model)
 
 
 def request_snapshot(alias):
@@ -278,11 +327,9 @@ def export_projection_reference(alias, snapshot, destination, llama_source):
     index = snapshot / "model.safetensors.index.json"
     files = json.loads(index.read_text(encoding="utf-8"))["weight_map"] if index.is_file() else None
     selected = {}
-    for layer in config["projections"]:
-        for projection in ("up", "gate"):
-            name = f"model.layers.{layer}.mlp.{projection}_proj.weight"
-            shard = files[name] if files is not None else "model.safetensors"
-            selected.setdefault(shard, []).append((name, f"blk.{layer}.ffn_{projection}.weight"))
+    for name, gguf_name in projection_names(config):
+        shard = files[name] if files is not None else "model.safetensors"
+        selected.setdefault(shard, []).append((name, gguf_name))
     writer = GGUFWriter(destination, "nm-projections", use_temp_file=True)
     try:
         for shard, tensors in sorted(selected.items()):
@@ -300,11 +347,16 @@ def export_projection_reference(alias, snapshot, destination, llama_source):
         writer.close()
 
 
+def variant_recipe(alias, deployment_manifest):
+    config = MODELS[alias]
+    return {"schema": 1, "model": alias, "revision": config["revision"], "llama_cpp": CATALOG["llama_cpp"],
+            "deployment_sha256": deployment_manifest["assets"]["deployment-q4.gguf"]["sha256"],
+            "layers": config["projections"], "hidden": config["hidden"], "ffn": config["intermediate"]}
+
+
 def prepare_variants(alias, deployment_manifest):
     config = MODELS[alias]
-    recipe = {"schema": 1, "model": alias, "revision": config["revision"], "llama_cpp": CATALOG["llama_cpp"],
-              "deployment_sha256": deployment_manifest["assets"]["deployment-q4.gguf"]["sha256"],
-              "layers": config["projections"], "hidden": config["hidden"], "ffn": config["intermediate"]}
+    recipe = variant_recipe(alias, deployment_manifest)
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     directory = DEPS / "llm-assets" / alias / f"variants-{key[:20]}"
     manifest_path = directory / "variants.json"
