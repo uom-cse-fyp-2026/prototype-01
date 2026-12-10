@@ -31,6 +31,13 @@ set(GGML_AVX2 ON CACHE BOOL "" FORCE)
 set(GGML_FMA ON CACHE BOOL "" FORCE)
 set(GGML_F16C ON CACHE BOOL "" FORCE)
 set(GGML_AVX512 OFF CACHE BOOL "" FORCE)
+set(GGML_AVX_VNNI OFF CACHE BOOL "" FORCE)
+set(GGML_AVX512_VBMI OFF CACHE BOOL "" FORCE)
+set(GGML_AVX512_VNNI OFF CACHE BOOL "" FORCE)
+set(GGML_AVX512_BF16 OFF CACHE BOOL "" FORCE)
+set(GGML_AMX_TILE OFF CACHE BOOL "" FORCE)
+set(GGML_AMX_INT8 OFF CACHE BOOL "" FORCE)
+set(GGML_AMX_BF16 OFF CACHE BOOL "" FORCE)
 set(GGML_BMI2 ON CACHE BOOL "" FORCE)
 add_subdirectory("${NM_LLAMA_SOURCE}" upstream EXCLUDE_FROM_ALL)
 
@@ -47,7 +54,7 @@ add_custom_command(OUTPUT "${NM_KERNEL_OBJECT}"
     "${CMAKE_CURRENT_BINARY_DIR}/kernels.ll" -o "${NM_KERNEL_OBJECT}"
   DEPENDS kernels.mlir VERBATIM)
 set_source_files_properties("${NM_KERNEL_OBJECT}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-add_library(nm_llm_runtime STATIC inspector.cpp "${NM_KERNEL_OBJECT}")
+add_library(nm_llm_runtime STATIC inspector.cpp multi.cpp weight_variants.cpp "${NM_KERNEL_OBJECT}")
 target_include_directories(nm_llm_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
   PRIVATE "${NM_LLAMA_SOURCE}/ggml/src")
 target_link_libraries(nm_llm_runtime PUBLIC ggml ggml-cpu Threads::Threads)

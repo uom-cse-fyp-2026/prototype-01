@@ -1,4 +1,5 @@
 #include "inspector.hpp"
+#include "multi.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -157,6 +158,10 @@ bool probing() {
     return mode == Mode::probe || mode == Mode::parallel_probe;
 }
 
+bool multi_mode() {
+    return mode == Mode::multi_forced || mode == Mode::multi_probe || mode == Mode::multi_scored;
+}
+
 [[noreturn]] void invalid(const char * message) {
     std::fprintf(stderr, "Prototype 01 invalid FFN tensor: %s\n", message);
     std::abort();
@@ -292,9 +297,7 @@ template<int projection>
 void project(ggml_tensor * dst, int worker, int workers, void * userdata) {
     auto & state = *static_cast<Layer *>(userdata);
     if (mode == Mode::adaptive || mode == Mode::scored || probing()) {
-        thread_local const auto tid = static_cast<pid_t>(syscall(SYS_gettid));
-        if (tids[worker].load(std::memory_order_relaxed) != tid)
-            tids[worker].store(tid, std::memory_order_relaxed);
+        register_worker(worker);
     }
     if (worker == 0) {
         state.invoked[projection] = true;
@@ -345,6 +348,20 @@ bool compatible(ggml_tensor * weight, ggml_tensor * input) {
 
 }  // namespace
 
+float dot_fp32(const float * input, const float * weights, int width) {
+    return dot32(input, weights, width);
+}
+
+int sampled_hardware() {
+    return hardware_state();
+}
+
+void register_worker(int worker) {
+    thread_local const auto tid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (tids[worker].load(std::memory_order_relaxed) != tid)
+        tids[worker].store(tid, std::memory_order_relaxed);
+}
+
 void configure(Mode selected, const std::vector<int> & enabled, int threads,
                const std::vector<LayerPolicy> & policies, const std::string & stress,
                const std::vector<ScoredPolicy> & scored) {
@@ -355,29 +372,35 @@ void configure(Mode selected, const std::vector<int> & enabled, int threads,
     }
     mode = selected;
     stress_case = stress;
-    for (const auto id : enabled) {
-        if (id < 0 || id >= max_layers) throw std::runtime_error("invalid projection layer");
-        layers[id] = std::make_unique<Layer>();
-        layers[id]->id = id;
-    }
-    for (const auto & policy : policies) {
-        layers.at(policy.layer)->policy[policy.projection] = policy;
-    }
-    for (const auto & item : scored) {
-        auto & layer = layers.at(item.layer);
-        if (!layer || (item.projection != 0 && item.projection != 1)) {
-            throw std::runtime_error("invalid scored policy");
+    if (!multi_mode()) {
+        for (const auto id : enabled) {
+            if (id < 0 || id >= max_layers) throw std::runtime_error("invalid projection layer");
+            layers[id] = std::make_unique<Layer>();
+            layers[id]->id = id;
         }
-        layer->scoring[item.projection] = item;
-        layer->has_scoring[item.projection] = true;
+        for (const auto & policy : policies) {
+            layers.at(policy.layer)->policy[policy.projection] = policy;
+        }
+        for (const auto & item : scored) {
+            auto & layer = layers.at(item.layer);
+            if (!layer || (item.projection != 0 && item.projection != 1)) {
+                throw std::runtime_error("invalid scored policy");
+            }
+            layer->scoring[item.projection] = item;
+            layer->has_scoring[item.projection] = true;
+        }
     }
-    if (mode == Mode::adaptive || mode == Mode::scored || probing()) {
+    if (mode == Mode::adaptive || mode == Mode::scored || mode == Mode::multi_scored || probing()) {
         monitor = std::thread(watch_hardware);
     }
 }
 
 void append_ffn(ggml_context * ctx, ggml_tensor * input, ggml_tensor * up, ggml_tensor * gate,
                 int layer, ggml_tensor * & up_output, ggml_tensor * & gate_output) {
+    if (multi_mode()) {
+        multi::append_ffn(ctx, input, up, gate, layer, up_output, gate_output);
+        return;
+    }
     if (mode == Mode::stock || layer < 0 || layer >= max_layers || !layers[layer] ||
         input->ne[1] != 1 || input->ne[2] != 1 || input->ne[3] != 1) return;
     if (input->type != GGML_TYPE_F32 || !ggml_is_contiguous(input) ||
@@ -399,6 +422,10 @@ void append_ffn(ggml_context * ctx, ggml_tensor * input, ggml_tensor * up, ggml_
 }
 
 void begin_token(int token) {
+    if (multi_mode()) {
+        multi::begin_token(token);
+        return;
+    }
     token_index = token;
     for (auto & layer : layers) if (layer) layer->prepared = false;
 }
@@ -409,6 +436,7 @@ void end_token() {
 
 bool ready(int count) {
     if (mode == Mode::stock) return true;
+    if (multi_mode()) return multi::ready(count);
     int found = 0;
     for (const auto & state : layers) {
         if (state && state->prepared && state->invoked[0] && state->invoked[1]) ++found;
@@ -417,6 +445,10 @@ bool ready(int count) {
 }
 
 void report() {
+    if (multi_mode()) {
+        multi::report();
+        return;
+    }
     for (const auto & state : layers) {
         if (!state || !state->prepared) continue;
         const auto combined = combine(*state);

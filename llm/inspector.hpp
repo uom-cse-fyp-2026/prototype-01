@@ -9,7 +9,8 @@ struct ggml_tensor;
 
 namespace nm_llm {
 
-enum class Mode { stock, a8, fp32, activation, adaptive, probe, parallel_probe, scored };
+enum class Mode { stock, a8, fp32, activation, adaptive, probe, parallel_probe, scored,
+                  multi_forced, multi_probe, multi_scored };
 struct LayerPolicy {
     int layer;
     int projection;
@@ -47,6 +48,9 @@ double monitor_us();
 void stop_monitor();
 bool ready(int layers);
 void verify_kernels();
+float dot_fp32(const float * input, const float * weights, int width);
+int sampled_hardware();
+void register_worker(int worker);
 
 void append_ffn(ggml_context * ctx, ggml_tensor * input, ggml_tensor * up, ggml_tensor * gate,
                 int layer, ggml_tensor * & up_output, ggml_tensor * & gate_output);

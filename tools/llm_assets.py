@@ -22,6 +22,7 @@ MODELS = CATALOG["models"]
 DEPS = ROOT / ".deps"
 BUILD = ROOT / os.environ.get("NM_LLM_BUILD_DIR", "build/llm")
 BINARY = BUILD / "bin/nm-llm"
+WEIGHT_VARIANTS = ("wfp32", "w8", "w6", "w3", "w2")
 
 
 def log(message):
@@ -265,6 +266,77 @@ def publish_gguf(pending, destination):
     pending.replace(destination)
 
 
+def export_projection_reference(alias, snapshot, destination, llama_source):
+    """Export original checkpoint matrices as F32, before any GGUF model conversion."""
+    from safetensors import safe_open
+    import torch
+
+    sys.path.insert(0, str(llama_source / "gguf-py"))
+    from gguf import GGUFWriter
+
+    config = MODELS[alias]
+    index = snapshot / "model.safetensors.index.json"
+    files = json.loads(index.read_text(encoding="utf-8"))["weight_map"] if index.is_file() else None
+    selected = {}
+    for layer in config["projections"]:
+        for projection in ("up", "gate"):
+            name = f"model.layers.{layer}.mlp.{projection}_proj.weight"
+            shard = files[name] if files is not None else "model.safetensors"
+            selected.setdefault(shard, []).append((name, f"blk.{layer}.ffn_{projection}.weight"))
+    writer = GGUFWriter(destination, "nm-projections", use_temp_file=True)
+    try:
+        for shard, tensors in sorted(selected.items()):
+            with safe_open(snapshot / shard, framework="pt", device="cpu") as source:
+                for name, gguf_name in tensors:
+                    weight = source.get_tensor(name)
+                    if (tuple(weight.shape) != (config["intermediate"], config["hidden"]) or
+                            weight.dtype not in (torch.float32, torch.float16, torch.bfloat16)):
+                        raise ValueError(f"Unsupported original checkpoint tensor {name}")
+                    writer.add_tensor(gguf_name, weight.float().contiguous().numpy())
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+    finally:
+        writer.close()
+
+
+def prepare_variants(alias, deployment_manifest):
+    config = MODELS[alias]
+    recipe = {"schema": 1, "model": alias, "revision": config["revision"], "llama_cpp": CATALOG["llama_cpp"],
+              "deployment_sha256": deployment_manifest["assets"]["deployment-q4.gguf"]["sha256"],
+              "layers": config["projections"], "hidden": config["hidden"], "ffn": config["intermediate"]}
+    key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+    directory = DEPS / "llm-assets" / alias / f"variants-{key[:20]}"
+    manifest_path = directory / "variants.json"
+    names = [f"{weight}.gguf" for weight in WEIGHT_VARIANTS]
+    with locked(directory / "variants.lock"):
+        if manifest_path.is_file():
+            stored = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if (stored["recipe"] == recipe and set(stored["assets"]) == set(names) and
+                    all(valid_gguf(directory / name) and
+                        (directory / name).stat().st_size == stored["assets"][name]["bytes"] and
+                        (directory / name).stat().st_mtime_ns == stored["assets"][name]["mtime_ns"]
+                        for name in names)):
+                return directory, stored
+        snapshot = request_snapshot(alias)
+        source = source_tree()
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            staging = Path(temporary)
+            selected = staging / "original-f32.gguf"
+            run([model_python(convert=True), __file__, "_export-projections", alias, snapshot, selected, source])
+            run([BINARY, "--pack-variants", selected, "--variant-dir", staging,
+                 "--variant-id", key, "--layers", ",".join(map(str, config["projections"])),
+                 "--width", config["hidden"], "--ffn-width", config["intermediate"]])
+            for name in names:
+                publish_gguf(staging / name, directory / name)
+        manifest = {"id": key, "recipe": recipe, "assets": {
+            name: {"bytes": (directory / name).stat().st_size, "mtime_ns": (directory / name).stat().st_mtime_ns,
+                   "sha256": sha_file(directory / name)}
+            for name in names}}
+        atomic_json(manifest_path, manifest)
+        return directory, manifest
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="command", required=True)
@@ -276,6 +348,10 @@ def parser():
     for name in ("_fetch", "_prefetch", "fetch"):
         sub = commands.add_parser(name)
         sub.add_argument("model", choices=MODELS, nargs="+" if name == "_prefetch" else None)
+    export = commands.add_parser("_export-projections")
+    export.add_argument("model", choices=MODELS)
+    for name in ("snapshot", "destination", "llama_source"):
+        export.add_argument(name, type=Path)
     return p
 
 
@@ -286,6 +362,8 @@ if __name__ == "__main__":
             build(args)
         elif args.command == "_fetch":
             print(fetch_model(args.model))
+        elif args.command == "_export-projections":
+            export_projection_reference(args.model, args.snapshot, args.destination, args.llama_source)
         elif args.command == "_prefetch":
             failed = []
             for alias in args.model:

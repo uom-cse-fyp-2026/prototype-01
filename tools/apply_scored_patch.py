@@ -174,6 +174,8 @@ r'''"llm-reference": ("llm_reference.py",),
 ]
 
 def main():
+    if (ROOT / "llm/multi.cpp").is_file():
+        sys.exit("The scored inspector is already integrated. The historical patch does not apply to this branch.")
     done, problems = {}, []
     for name, edits in EDITS.items():
         path = ROOT / name
