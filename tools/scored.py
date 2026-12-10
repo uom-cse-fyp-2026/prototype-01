@@ -98,12 +98,27 @@ def calibrate(args, run):
             run_native(args, "probe", seed, stress, keep=path)
         sets[stress] = read_traces(path)[1]
     busy = group(read_traces(args.policy_dir / "calibrate-contended.tsv")[1])
+    lines, details = fit_policies(sets, busy, args.floor)
+    print(f"accuracy line = {args.floor}  (calibration prompts, clean + spike + mixed)")
+    print(f"{'k':>5} {'speedup':>8} {'accuracy':>9}")
+    best = details["k"]
+    for k, (speed, accuracy) in details["table"].items():
+        print(f"{k:>5} {speed:8.3f} {accuracy:9.4f}" + ("  <== chosen" if int(k) == best else ""))
+    if details["table"][str(best)][1] < args.floor:
+        print("WARNING: no k reaches the accuracy line; using the most careful k")
+    args.scored.write_text(lines)
+    (run / "scored-policy.json").write_text(json.dumps(details, indent=2))
+    print(f"\nWrote {args.scored}")
+
+
+def fit_policies(sets, busy, floor):
+    """Fit legacy binary scored policies from disjoint training traces."""
     everything = [r for rows in sets.values() for r in rows]
+    normal = group(sets["clean"])
     points = {}
     for point, rows in group(everything).items():
-        clean = group(sets["clean"])[point]
         points[point] = dict(line=fit([(r["a8_residual"], r["relative_error"]) for r in rows]),
-                             normal=speeds(clean), busy=speeds(busy[point]))
+                             normal=speeds(normal[point]), busy=speeds(busy[point]))
 
     def evaluate(k):
         time = err = 0.0
@@ -119,24 +134,17 @@ def calibrate(args, run):
         return len(everything) / time, 1 - err / len(everything)
 
     table = {k: evaluate(k) for k in KS}
-    feasible = [k for k in KS if table[k][1] >= args.floor]
+    feasible = [k for k in KS if table[k][1] >= floor]
     best = max(feasible, key=lambda k: table[k][0]) if feasible else KS[-1]
-    print(f"accuracy line = {args.floor}  (calibration prompts, clean + spike + mixed)")
-    print(f"{'k':>5} {'speedup':>8} {'accuracy':>9}")
-    for k, (s, a) in table.items():
-        print(f"{k:>5} {s:8.3f} {a:9.4f}{'  <== chosen' if k == best else ''}")
-    if not feasible:
-        print("WARNING: no k reaches the accuracy line; using the most careful k")
     lines = []
     for (layer, proj), p in sorted(points.items()):
         values = [layer, proj, repr(p["line"][0]), repr(p["line"][1]), best,
                   repr(p["normal"][0]), repr(p["normal"][1]), repr(p["busy"][0]), repr(p["busy"][1])]
         lines.append(" ".join(map(str, values)))
-    args.scored.write_text("\n".join(lines) + "\n")
-    (run / "scored-policy.json").write_text(json.dumps(
-        {"floor": args.floor, "k": best, "table": {str(k): v for k, v in table.items()},
-         "points": {f"{a}.{b}": p for (a, b), p in points.items()}}, indent=2))
-    print(f"\nWrote {args.scored}")
+    return "\n".join(lines) + "\n", {
+        "floor": floor, "k": best, "table": {str(k): v for k, v in table.items()},
+        "points": {f"{a}.{b}": p for (a, b), p in points.items()},
+    }
 
 
 def quality(args, run):

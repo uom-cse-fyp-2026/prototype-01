@@ -1,0 +1,40 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+struct ggml_context;
+struct ggml_tensor;
+
+namespace nm_llm::multi {
+
+enum class Mode { forced, probe, scored };
+
+struct Options {
+    Mode mode;
+    std::string precision;
+    std::string variant_dir;
+    std::string variant_id;
+    std::string policy;
+    std::string policy_key;
+    std::string stress;
+    int width;
+    int rows;
+    std::size_t budget;
+    double error_budget;
+    int k;
+    bool observe_error;
+    bool paired_audit;
+};
+
+void configure(const Options & options, const std::vector<int> & layers);
+void list_precisions();
+void begin_token(int token);
+bool ready(int count);
+void report();
+void verify();
+void append_ffn(ggml_context * ctx, ggml_tensor * input, ggml_tensor * up, ggml_tensor * gate,
+                int layer, ggml_tensor * & up_output, ggml_tensor * & gate_output);
+
+}  // namespace nm_llm::multi

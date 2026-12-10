@@ -3,6 +3,7 @@
 
 import argparse
 from array import array
+import math
 import os
 from pathlib import Path
 import random
@@ -109,19 +110,23 @@ def verify(binary, quantizer, arch):
         output = Path(folder) / f"{arch}.q4.gguf"
         request = Path(folder) / "requests.txt"
         policy = Path(folder) / "policy.txt"
+        scored = Path(folder) / "scored.txt"
         write_fixture(source, arch)
         subprocess.run([quantizer, "--tensor-type", r"^blk\.0\.ffn_(gate|up)\.weight$=q4_k",
                         str(source), str(output), "Q4_K_M", "1"], check=True, capture_output=True)
         text = "Small fixtures exercise the complete transformer graph."
         request.write_text("fixture\tgeneration-timing\tidle\t0\t3\t" + text.encode().hex() + "\n")
         policy.write_text("0 0 100 1 .5 0 1\n0 1 100 1 .5 0 0\n")
-        for mode in ("stock", "fp32", "a8", "probe", "parallel-probe", "activation", "adaptive"):
+        scored.write_text("0 0 1 0 8 2 1 2 1\n0 1 1 0 8 2 1 2 1\n")
+        for mode in ("stock", "fp32", "a8", "probe", "parallel-probe", "activation", "adaptive", "scored"):
             args = [binary, "--model", str(output), "--mode", mode, "--requests", str(request),
                     "--threads", str(min(2, len(os.sched_getaffinity(0)))), "--context", "512",
                     "--stress", "clean", "--arch", arch, "--width", str(WIDTH), "--depth", "1",
                     "--layers", "0"]
             if mode in ("activation", "adaptive"):
                 args += ["--policy", str(policy)]
+            if mode == "scored":
+                args += ["--scored-policy", str(scored)]
             result = subprocess.run(args, capture_output=True, text=True)
             if result.returncode:
                 raise RuntimeError(f"{arch}/{mode}: {result.stderr}")
@@ -143,7 +148,81 @@ def verify(binary, quantizer, arch):
             )
         if len(cases) != 1 or cases[0]["decode_steps"] != 3 or len(projections) != 6:
             raise AssertionError(f"{arch}: Python/native experiment protocol mismatch")
-    print(f"{arch}: seven native modes completed a full synthetic decode")
+        if arch == "qwen3":
+            verify_multi(binary, source, output, Path(folder), arch)
+    print(f"{arch}: eight legacy native modes completed a full synthetic decode")
+
+
+def verify_multi(binary, source, deployment, folder, arch):
+    shapes = ["--width", str(WIDTH), "--ffn-width", str(FFN), "--layers", "0"]
+    variant_options = ["--variant-dir", str(folder), "--variant-id", "fixture-v1"]
+    subprocess.run([binary, "--pack-variants", str(source), *shapes, *variant_options],
+                   check=True, capture_output=True)
+    listed = subprocess.check_output([binary, "--list-precisions"], text=True).splitlines()
+    configs = {row.split("\t")[0]: row.split("\t")[1:] for row in listed}
+    expected = ({f"{weight}-{activation}" for weight in ("wfp32", "w8", "w4", "w3")
+                 for activation in ("afp32", "abf16", "a8", "a4")} |
+                {"w6-afp32", "w6-abf16", "w6-a8", "w2-a8", "w4-a6"})
+    assert set(configs) == expected and len(listed) == len(expected)
+    assert configs["w8-a8"][1] == "Q8_0" and configs["w4-a8"][1] == "Q8_K"
+    request = folder / "multi-requests.tsv"
+    text = "The same identified teacher forced prompts exercise the decoder and projections."
+    request.write_text(f"fixture\ttrace\tidle\t0\t3\t{text.encode().hex()}\n")
+    out = folder / "multi-log.tsv"
+    base = [binary, "--model", str(deployment), "--requests", str(request),
+            "--threads", str(min(2, len(os.sched_getaffinity(0)))), "--context", "512",
+            "--stress", "clean", "--arch", arch, "--depth", "1", *shapes]
+
+    def native(mode, options, error=None):
+        result = subprocess.run([*base, "--mode", mode, *options], capture_output=True, text=True)
+        if error:
+            assert result.returncode and error in result.stderr, result.stderr
+            return None
+        if result.returncode:
+            raise RuntimeError(f"fixture {mode} {options}: {result.stderr}")
+        out.write_text(result.stdout)
+        cases, traces = experiment.read_traces(out)
+        assert len(cases) == 1 and cases[0]["scored"] == 3 and len(traces) == 6
+        return cases[0]["nll"], traces
+
+    legacy_a8, _ = native("a8", [])
+    legacy_fp, _ = native("fp32", [])
+    for name in sorted(configs):
+        score, traces = native("multi-forced", [*variant_options, "--precision", name])
+        assert {row["precision"] for row in traces} == {name}
+        assert {row["fallback"] for row in traces} == {0}
+        assert {row["joint_error"] for row in traces} == {-1}
+        if name == "w4-a8":
+            assert score == legacy_a8
+        if name == "w4-afp32":
+            assert score == legacy_fp
+        score, traces = native("multi-probe", [*variant_options, "--precision", name])
+        assert score == legacy_fp
+        for row in traces:
+            for key in ("weight_error", "activation_error", "joint_error"):
+                assert math.isfinite(row[key]) and row[key] >= 0
+            if name.endswith("-afp32"):
+                assert row["activation_error"] == 0 and row["weight_error"] == row["joint_error"]
+            if name.startswith("wfp32-"):
+                assert row["weight_error"] == 0 and row["activation_error"] == row["joint_error"]
+
+    policy = folder / "multi-policy.txt"
+    policy.write_text("nm-multi-v1 fixture-machine\n0 0 w4-a4 0 16 0 999 0 0 0 0 0 0 0 40\n")
+    flags = ["--multi-policy", str(policy)]
+    _, default = native("multi-scored", variant_options)
+    _, stale = native("multi-scored", [*variant_options, *flags, "--multi-policy-key", "stale"])
+    _, missing = native("multi-scored", [*variant_options, "--multi-policy", str(folder / "missing.txt")])
+    for traces in (default, stale, missing):
+        assert all(row["fallback"] and row["precision"] == "wfp32-afp32" for row in traces)
+        assert {row["resident_variant_bytes"] for row in traces} == {WIDTH * FFN * 2 * 4}
+    native("multi-scored", [*variant_options, *flags, "--multi-policy-key", "fixture-machine"])
+    native("multi-scored", [*variant_options, "--variant-memory-mib", "0"], "memory budget")
+    native("multi-forced", ["--variant-dir", str(folder), "--variant-id", "other", "--precision", "w3-a4"],
+           "variant identity")
+    native("multi-forced", ["--precision", "w5-a4"], "Unknown precision configuration")
+    policy.write_text(policy.read_text() + "0 0 w4-a4 0 16 0 999 0 0 0 0 0 0 0 40\n")
+    native("multi-scored", [*variant_options, *flags, "--multi-policy-key", "fixture-machine"], "Duplicate")
+    print("qwen3: all 21 forced and paired-probe paths, legacy equality, variant loading and fallback verified")
 
 
 if __name__ == "__main__":

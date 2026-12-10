@@ -24,6 +24,9 @@ MODES = ("stock", "a8", "fp32", "activation", "adaptive")
 CONDITIONS = ("idle", "contended", "transition")
 OP_FIELDS = ("token", "layer", "projection", "selected_a8", "hardware", "peak_rms",
              "a8_residual", "relative_error", "prepare_us", "decision_us", "a8_us", "fp32_us")
+MP_FIELDS = ("token", "layer", "projection", "precision", "hardware", "peak_rms", "weight_error",
+             "activation_error", "joint_error", "prepare_us", "decision_us", "dispatch_us", "kernel_us",
+             "switched", "resident_variant_bytes", "fallback", "predicted_error")
 RESULT_FIELDS = ("prefill_us", "ttft_us", "decode_steps", "decode_us", "step_p50_us", "step_p95_us",
                  "peak_rss_bytes", "monitor_us", "scored", "nll")
 
@@ -89,7 +92,8 @@ def request(case, text, task="trace", condition="idle", prefix=0, tokens=16):
     return case, task, condition, prefix, tokens, text.encode("utf-8").hex()
 
 
-def native(args, directory, label, model_path, mode, requests, *, layers=None, stress="clean", policy=None):
+def native(args, directory, label, model_path, mode, requests, *, layers=None, stress="clean", policy=None,
+           scored_policy=None, extra=()):
     directory.mkdir(parents=True, exist_ok=True)
     config = MODELS[args.model]
     layers = config["projections"] if layers is None else layers
@@ -113,7 +117,17 @@ def native(args, directory, label, model_path, mode, requests, *, layers=None, s
                     keys = ("layer", "projection", "peak_limit", "residual_limit", "normal_ratio", "contended_ratio")
                     stream.write(" ".join(str(entry[key]) for key in keys) + f" {int(entry['enabled'])}\n")
             command.extend(["--policy", numeric])
-        signature = hashlib.sha256(inputs.read_bytes() + json.dumps(policy, sort_keys=True).encode()).hexdigest()
+        command.extend(extra)
+        if scored_policy is not None:
+            command.extend(["--scored-policy", scored_policy])
+        payload = inputs.read_bytes() + json.dumps(policy, sort_keys=True).encode()
+        if scored_policy is not None:
+            payload += scored_policy.read_bytes()
+        if extra:
+            payload += json.dumps(list(map(str, extra))).encode()
+            if "--multi-policy" in extra:
+                payload += Path(extra[extra.index("--multi-policy") + 1]).read_bytes()
+        signature = hashlib.sha256(payload).hexdigest()
         expected = {"requests_and_policy": signature, "mode": mode, "stress": stress,
                     "model": str(model_path), "layers": layers}
         if output.is_file() and manifest.is_file() and json.loads(manifest.read_text()) == expected:
@@ -144,6 +158,11 @@ def read_traces(path):
             elif kind == "op" and current is not None and len(row) == len(OP_FIELDS):
                 numbers = [int(value) for value in row[:5]] + [float(value) for value in row[5:]]
                 operations.append({**current, **dict(zip(OP_FIELDS, numbers))})
+            elif kind == "mp" and current is not None and len(row) == len(MP_FIELDS):
+                values = [int(value) for value in row[:3]] + [row[3], int(row[4])]
+                values += [float(value) for value in row[5:13]]
+                values += [int(value) for value in row[13:16]] + [float(row[16])]
+                operations.append({**current, **dict(zip(MP_FIELDS, values))})
             elif kind == "result" and current is not None and len(row) == len(RESULT_FIELDS) + 2:
                 if current["case"] != row[0]:
                     raise ValueError(f"Mismatched native case in {path}")

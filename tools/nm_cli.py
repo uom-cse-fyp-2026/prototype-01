@@ -13,7 +13,8 @@ TOOLS = {"llm-build": ("llm_assets.py", "build"),
          "llm-run": ("llm_experiment.py", "run"),
          "llm-generate": ("llm_experiment.py", "generate"),
          "llm-reference": ("llm_reference.py",),
-         "llm-scored": ("scored.py",)}
+         "llm-scored": ("scored.py",),
+         "llm-multi": ("multi_precision.py",)}
 
 
 def doctor():

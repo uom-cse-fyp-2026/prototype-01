@@ -1,4 +1,6 @@
 #include "inspector.hpp"
+#include "multi.hpp"
+#include "weight_variants.hpp"
 #include "llama.h"
 
 #include <algorithm>
@@ -9,6 +11,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <sched.h>
@@ -68,7 +71,8 @@ Mode parse_mode(const std::string & name) {
         {"stock", Mode::stock}, {"a8", Mode::a8}, {"fp32", Mode::fp32},
         {"activation", Mode::activation}, {"adaptive", Mode::adaptive},
         {"probe", Mode::probe}, {"parallel-probe", Mode::parallel_probe},
-        {"scored", Mode::scored}};
+        {"scored", Mode::scored}, {"multi-forced", Mode::multi_forced},
+        {"multi-probe", Mode::multi_probe}, {"multi-scored", Mode::multi_scored}};
     return values.at(name);
 }
 
@@ -123,6 +127,7 @@ std::vector<nm_llm::ScoredPolicy> read_scored(const std::string & path, const st
 }
 
 std::vector<int> pin_cpus(int threads) {
+    if (threads < 1 || threads > 64) throw std::runtime_error("Expected 1–64 threads");
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof(allowed), &allowed)) throw std::runtime_error("Cannot read CPU affinity");
@@ -329,6 +334,11 @@ int main(int argc, char ** argv) {
         if (argc == 2 && std::string(argv[1]) == "--self-test") {
             nm_llm::configure(Mode::stock, {}, 1, {});
             nm_llm::verify_kernels();
+            nm_llm::multi::verify();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--list-precisions") {
+            nm_llm::multi::list_precisions();
             return 0;
         }
         std::unordered_map<std::string, std::string> options;
@@ -336,11 +346,18 @@ int main(int argc, char ** argv) {
             if (i + 1 == argc || !options.emplace(argv[i], argv[i + 1]).second)
                 throw std::runtime_error("Expected unique native argument/value pairs");
         }
+        std::vector<int> layers;
+        for (const auto & value : split(options.at("--layers"), ',')) layers.push_back(std::stoi(value));
+        if (options.count("--pack-variants")) {
+            nm_llm::configure(Mode::stock, {}, 1, {});
+            nm_llm::multi::pack_variants(options.at("--pack-variants"), options.at("--variant-dir"),
+                options.at("--variant-id"), layers, std::stoi(options.at("--width")),
+                std::stoi(options.at("--ffn-width")));
+            return 0;
+        }
         const int threads = std::stoi(options.at("--threads"));
         const auto mode = parse_mode(options.at("--mode"));
         auto cpus = pin_cpus(threads);
-        std::vector<int> layers;
-        for (const auto & value : split(options.at("--layers"), ',')) layers.push_back(std::stoi(value));
         const auto policy = read_policy(options["--policy"], layers);
         if ((mode == Mode::adaptive || mode == Mode::activation) && policy.empty())
             throw std::runtime_error("Adaptive mode requires a complete frozen policy");
@@ -349,6 +366,25 @@ int main(int argc, char ** argv) {
             throw std::runtime_error("Scored mode requires a scored policy");
         nm_llm::configure(mode, layers, threads, policy, options.at("--stress"), scored);
         struct MonitorGuard { ~MonitorGuard() { nm_llm::stop_monitor(); } } guard;
+        if (mode == Mode::multi_forced || mode == Mode::multi_probe || mode == Mode::multi_scored) {
+            namespace multi = nm_llm::multi;
+            const auto kind = mode == Mode::multi_scored ? multi::Mode::scored :
+                (mode == Mode::multi_probe ? multi::Mode::probe : multi::Mode::forced);
+            std::size_t budget = std::numeric_limits<std::size_t>::max();
+            if (options.count("--variant-memory-mib")) {
+                const auto cap = std::stoll(options.at("--variant-memory-mib"));
+                constexpr std::size_t mib = 1024 * 1024;
+                if (cap < 0 || static_cast<uint64_t>(cap) > budget / mib)
+                    throw std::runtime_error("Invalid resident variant memory budget");
+                budget = cap * mib;
+            }
+            multi::configure({kind, options["--precision"], options["--variant-dir"], options["--variant-id"],
+                options["--multi-policy"], options["--multi-policy-key"], options.at("--stress"),
+                std::stoi(options.at("--width")), std::stoi(options.at("--ffn-width")), budget,
+                options.count("--combined-error-budget") ? std::stod(options.at("--combined-error-budget")) : .10,
+                options.count("--risk-k") ? std::stoi(options.at("--risk-k")) : 10,
+                options["--observe-error"] == "1", options["--paired-audit"] == "1"}, layers);
+        }
         llama_backend_init();
         auto params = llama_model_default_params();
         params.n_gpu_layers = 0;

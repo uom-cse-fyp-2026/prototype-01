@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import llm_assets as assets
 import llm_experiment as experiment
+import multi_precision as multi
 
 
 class ModelSelection(unittest.TestCase):
@@ -79,6 +80,37 @@ class QuantizationGuard(unittest.TestCase):
         self.assertEqual(scores["false_safe"], 0)
         self.assertEqual(scores["false_fallback"], 0)
         self.assertFalse(experiment.fit_guard([safe] * 31, [])["enabled"])
+
+
+class MultiPrecisionPolicy(unittest.TestCase):
+    def observations(self):
+        return [dict(case=f"prompt-{i // 8}", token=i % 8, peak_rms=2 + i / 8,
+                     weight_error=.02 + i / 1000, activation_error=.01, joint_error=.04 + (i % 3) / 100,
+                     kernel_us=20, dispatch_us=2, prepare_us=3)
+                for i in range(16)]
+
+    def test_policy_requires_distinct_samples_and_prices_full_preparation(self):
+        rows = self.observations()
+        self.assertIsNone(multi.policy_point(rows[:8] * 4, rows))
+        policy = multi.policy_point(rows, rows)
+        self.assertEqual(policy["cost_us"], 28)
+        slope, intercept = policy["models"]["joint_error"]
+        for row in rows:
+            upper = max(0, slope * row["peak_rms"] + intercept) + policy["margin"]
+            self.assertGreaterEqual(upper + 1e-12, row["joint_error"])
+        line, item = multi.policy_text("host-key", [
+            dict(policy, layer=12, projection=1, hardware=0, precision="w3-a4")]).splitlines()
+        self.assertEqual(line, "nm-multi-v1 host-key")
+        self.assertEqual(item.split()[:5], ["12", "1", "w3-a4", "0", "16"])
+        self.assertEqual(len(item.split()), 15)
+
+    def test_selected_prompt_sets_are_disjoint(self):
+        for profile in multi.PROFILES.values():
+            calibration = multi.selected_prompts("calibration", profile["calibration_prompts"])
+            evaluation = multi.selected_prompts("evaluation", profile["evaluation_prompts"])
+            self.assertEqual(len(calibration), profile["calibration_prompts"])
+            self.assertEqual(len(evaluation), profile["evaluation_prompts"])
+            self.assertFalse({row["id"] for row in calibration} & {row["id"] for row in evaluation})
 
 
 if __name__ == "__main__":
