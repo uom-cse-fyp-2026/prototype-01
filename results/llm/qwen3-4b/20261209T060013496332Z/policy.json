@@ -1,0 +1,161 @@
+{
+  "identity": {
+    "model": "qwen3-4b",
+    "configuration": {
+      "repo": "Qwen/Qwen3-4B",
+      "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+      "architecture": "Qwen3ForCausalLM",
+      "gguf_architecture": "qwen3",
+      "hidden": 2560,
+      "intermediate": 9728,
+      "layers": 36,
+      "projections": [
+        0,
+        12,
+        24,
+        35
+      ],
+      "tokenizer": [
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "assets": {
+      "model": "qwen3-4b",
+      "recipe": {
+        "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+        "llama_cpp": "8c447d583f5705723106cd989ea4c2e1019214f4",
+        "bf16": true,
+        "quantization": "Q4_K_M",
+        "projection_type": "q4_k",
+        "projection_layers": [
+          0,
+          12,
+          24,
+          35
+        ]
+      },
+      "assets": {
+        "reference-bf16.gguf": {
+          "bytes": 8051285024,
+          "mtime_ns": 1796791024454147953,
+          "sha256": "95990aa69ef75530565f2a0765ee860a7a2d0413a1a80b5b1d0ee118129a97e4"
+        },
+        "deployment-q4.gguf": {
+          "bytes": 2497280544,
+          "mtime_ns": 1796791078864803409,
+          "sha256": "57c1cd82a02d3e8242ea2566f6e53edb90d2aecdb6f2af91b37a5773f2d5cdd0"
+        }
+      }
+    },
+    "binary_sha256": "14e8b328d6f5ef1fb08710623a79551668acca8ebd2a3ddae4797cad7d1ab6ff",
+    "cpu": {
+      "model name": "Intel(R) Xeon(R) CPU E7-4820 v3 @ 1.90GHz",
+      "flags": "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm cpuid_fault epb invpcid_single pti intel_ppin ssbd ibrs ibpb stibp tpr_shadow vnmi flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm cqm xsaveopt cqm_llc cqm_occup_llc dtherm arat pln pts md_clear flush_l1d"
+    },
+    "machine": "x86_64",
+    "affinity": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "threads": 8,
+    "context": 2048,
+    "policy_schema": 1,
+    "prompt_suite_sha256": "ed01c3ff17ddb5325cefd936a0ae22dcfafa7192af197d5a43f307dfcdb88403"
+  },
+  "rows": [
+    {
+      "layer": 0,
+      "projection": 0,
+      "enabled": true,
+      "calibration_accepts": 1152,
+      "peak_limit": 10.2654379,
+      "residual_limit": 0.00918137883,
+      "normal_ratio": 0.7059656210042309,
+      "contended_ratio": 0.42430175020893074
+    },
+    {
+      "layer": 0,
+      "projection": 1,
+      "enabled": true,
+      "calibration_accepts": 1152,
+      "peak_limit": 10.2654379,
+      "residual_limit": 0.00918137883,
+      "normal_ratio": 0.6491056122170629,
+      "contended_ratio": 0.4102847898877013
+    },
+    {
+      "layer": 12,
+      "projection": 0,
+      "enabled": true,
+      "calibration_accepts": 1152,
+      "peak_limit": 21.0412623,
+      "residual_limit": 0.0161615069,
+      "normal_ratio": 0.7046104664918376,
+      "contended_ratio": 0.3900362559488056
+    },
+    {
+      "layer": 12,
+      "projection": 1,
+      "enabled": true,
+      "calibration_accepts": 1152,
+      "peak_limit": 21.0412623,
+      "residual_limit": 0.0161615069,
+      "normal_ratio": 0.4139574013640244,
+      "contended_ratio": 0.3552067252739466
+    },
+    {
+      "layer": 24,
+      "projection": 0,
+      "enabled": true,
+      "calibration_accepts": 1152,
+      "peak_limit": 32.8298354,
+      "residual_limit": 0.0239729201,
+      "normal_ratio": 0.6984232191012674,
+      "contended_ratio": 0.3937123492618563
+    },
+    {
+      "layer": 24,
+      "projection": 1,
+      "enabled": true,
+      "calibration_accepts": 1152,
+      "peak_limit": 32.8298354,
+      "residual_limit": 0.0239729201,
+      "normal_ratio": 0.5041483964872138,
+      "contended_ratio": 0.36899322416361746
+    },
+    {
+      "layer": 35,
+      "projection": 0,
+      "enabled": true,
+      "calibration_accepts": 1152,
+      "peak_limit": 33.8906149,
+      "residual_limit": 0.028375429,
+      "normal_ratio": 0.705856727444632,
+      "contended_ratio": 0.3902961549803506
+    },
+    {
+      "layer": 35,
+      "projection": 1,
+      "enabled": true,
+      "calibration_accepts": 1152,
+      "peak_limit": 33.8906149,
+      "residual_limit": 0.028375429,
+      "normal_ratio": 0.7314543616147875,
+      "contended_ratio": 0.40723925281307893
+    }
+  ],
+  "relative_error_budget": 0.03,
+  "inspection_comparison_us": {
+    "single_simd": 2.03425,
+    "ggml_workers": 2.1,
+    "single_simd_decode_step": 256188.0884375,
+    "ggml_workers_decode_step": 255700.67875000002
+  }
+}

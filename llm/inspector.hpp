@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -8,7 +9,7 @@ struct ggml_tensor;
 
 namespace nm_llm {
 
-enum class Mode { stock, a8, fp32, activation, adaptive, probe, parallel_probe };
+enum class Mode { stock, a8, fp32, activation, adaptive, probe, parallel_probe, scored };
 struct LayerPolicy {
     int layer;
     int projection;
@@ -19,9 +20,25 @@ struct LayerPolicy {
     bool enabled;
 };
 
+// Score-based inspector: no pass/fail limits. 8-bit runs when
+//   fast * (1 - predicted_error)^k  >  slow
+// where predicted_error = slope * rounding_residual + intercept.
+struct ScoredPolicy {
+    int layer;
+    int projection;
+    double slope;
+    double intercept;
+    int64_t k;
+    double fast_normal;      // speed of the 8-bit path vs FP32 (idle machine)
+    double slow_normal;      // speed of the FP32 path (inspection cost included)
+    double fast_contended;
+    double slow_contended;
+};
+
 // The standalone runner owns one llama context. Configure before graph creation.
 void configure(Mode mode, const std::vector<int> & layers, int threads,
-               const std::vector<LayerPolicy> & policy, const std::string & stress = "clean");
+               const std::vector<LayerPolicy> & policy, const std::string & stress = "clean",
+               const std::vector<ScoredPolicy> & scored = {});
 void begin_token(int token);
 void end_token();
 void report();

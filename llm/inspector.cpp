@@ -38,6 +38,7 @@ struct MemRef {
 
 extern "C" float _mlir_ciface_nm_p01_dot(const MemRef *, const MemRef *, int64_t);
 extern "C" int32_t nm_p01_guard(double, double, double, double);
+extern "C" int32_t nm_p01_score(double, double, double, int64_t);
 
 struct alignas(64) PrepareStats {
     double sum = 0;
@@ -57,6 +58,8 @@ struct Layer {
     int id = 0;
     int width = 0;
     LayerPolicy policy[2]{};
+    ScoredPolicy scoring[2]{};
+    bool has_scoring[2]{};
     bool selected[2]{};
     bool invoked[2]{};
     bool prepared = false;
@@ -223,7 +226,8 @@ void prepare_activation(ggml_tensor * dst, int worker, int workers, void * userd
         const double ratio = hardware == 0 ? policy.normal_ratio : policy.contended_ratio;
         return policy.enabled && (hardware == 0 || hardware == 1) && ratio > 0.0 && ratio <= .95;
     };
-    const bool inspect = probing() || ((mode == Mode::activation || mode == Mode::adaptive) &&
+    const bool inspect = probing() || mode == Mode::scored ||
+        ((mode == Mode::activation || mode == Mode::adaptive) &&
         (affordable(state.policy[0]) || affordable(state.policy[1])));
     PrepareStats result;
     std::array<float, QK_K> stressed{};
@@ -264,6 +268,17 @@ void prepare_activation(ggml_tensor * dst, int worker, int workers, void * userd
     const auto start_decision = Clock::now();
     for (int p = 0; p < 2; ++p) {
         const auto & policy = state.policy[p];
+        if (mode == Mode::scored) {
+            const auto & item = state.scoring[p];
+            const double raw = item.slope * relative_residual(result) + item.intercept;
+            const double error = std::min(std::max(raw, 0.0), 1.0);
+            const bool busy = hardware == 1;
+            state.selected[p] = (hardware == 0 || hardware == 1) && state.has_scoring[p] &&
+                nm_p01_score(busy ? item.fast_contended : item.fast_normal,
+                             busy ? item.slow_contended : item.slow_normal,
+                             error, item.k) != 0;
+            continue;
+        }
         state.selected[p] = mode == Mode::a8 ||
             ((mode == Mode::activation || mode == Mode::adaptive) && affordable(policy) &&
              nm_p01_guard(peak_to_rms(state, result), relative_residual(result),
@@ -276,7 +291,7 @@ void prepare_activation(ggml_tensor * dst, int worker, int workers, void * userd
 template<int projection>
 void project(ggml_tensor * dst, int worker, int workers, void * userdata) {
     auto & state = *static_cast<Layer *>(userdata);
-    if (mode == Mode::adaptive || probing()) {
+    if (mode == Mode::adaptive || mode == Mode::scored || probing()) {
         thread_local const auto tid = static_cast<pid_t>(syscall(SYS_gettid));
         if (tids[worker].load(std::memory_order_relaxed) != tid)
             tids[worker].store(tid, std::memory_order_relaxed);
@@ -331,7 +346,8 @@ bool compatible(ggml_tensor * weight, ggml_tensor * input) {
 }  // namespace
 
 void configure(Mode selected, const std::vector<int> & enabled, int threads,
-               const std::vector<LayerPolicy> & policies, const std::string & stress) {
+               const std::vector<LayerPolicy> & policies, const std::string & stress,
+               const std::vector<ScoredPolicy> & scored) {
     if (threads < 1 || threads > max_workers ||
         !__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") ||
         !__builtin_cpu_supports("f16c") || !__builtin_cpu_supports("bmi2")) {
@@ -347,7 +363,15 @@ void configure(Mode selected, const std::vector<int> & enabled, int threads,
     for (const auto & policy : policies) {
         layers.at(policy.layer)->policy[policy.projection] = policy;
     }
-    if (mode == Mode::adaptive || probing()) {
+    for (const auto & item : scored) {
+        auto & layer = layers.at(item.layer);
+        if (!layer || (item.projection != 0 && item.projection != 1)) {
+            throw std::runtime_error("invalid scored policy");
+        }
+        layer->scoring[item.projection] = item;
+        layer->has_scoring[item.projection] = true;
+    }
+    if (mode == Mode::adaptive || mode == Mode::scored || probing()) {
         monitor = std::thread(watch_hardware);
     }
 }
@@ -438,7 +462,9 @@ void verify_kernels() {
     for (int i = 0; i < QK_K; ++i) expected += first[i] * second[i];
     if (dot32(first.data(), second.data(), QK_K) != expected ||
         !nm_p01_guard(1, .01, 2, .03) || nm_p01_guard(3, .01, 2, .03) ||
-        nm_p01_guard(1, .04, 2, .03) || nm_p01_guard(NAN, .01, 2, .03)) {
+        nm_p01_guard(1, .04, 2, .03) || nm_p01_guard(NAN, .01, 2, .03) ||
+        !nm_p01_score(1.5, 1.0, 0.0, 20) || nm_p01_score(1.5, 1.0, 0.1, 20) ||
+        nm_p01_score(1.5, 1.0, NAN, 20)) {
         throw std::runtime_error("Generated MLIR kernel or risk predicate disagrees with reference");
     }
     // Exercise a real ggml graph with shared preparation and different sibling decisions.
