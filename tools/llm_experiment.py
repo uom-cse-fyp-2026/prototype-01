@@ -29,6 +29,8 @@ MP_FIELDS = ("token", "layer", "projection", "precision", "hardware", "peak_rms"
              "switched", "resident_variant_bytes", "fallback", "predicted_error")
 MP_DECISION_FIELDS = ("previous_precision", "feature_us", "fallback_reason", "loaded_mask", "calibrated_mask",
                       "eligible_mask", "unloaded_mask", "no_policy_mask", "out_of_range_mask", "error_budget_mask")
+MP_FEATURE_FIELDS = ("a8_residual", "residual_us", "transition_penalty_us", "exclusive_dispatch_us",
+                     "projection_wall_us", "residual_quant_us")
 RESULT_FIELDS = ("prefill_us", "ttft_us", "decode_steps", "decode_us", "step_p50_us", "step_p95_us",
                  "peak_rss_bytes", "monitor_us", "scored", "nll")
 
@@ -102,6 +104,8 @@ def native(args, directory, label, model_path, mode, requests, *, layers=None, s
     output = directory / f"{label}.tsv"
     pending = directory / f"{label}.partial"
     manifest = directory / f"{label}.json"
+    monitoring = getattr(args, "cpu_settings", None)
+    activity_path = directory / f"{label}-cpu.json"
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         root = Path(temporary)
         inputs = root / "requests.tsv"
@@ -134,19 +138,34 @@ def native(args, directory, label, model_path, mode, requests, *, layers=None, s
         signature = hashlib.sha256(payload).hexdigest()
         expected = {"requests_and_policy": signature, "mode": mode, "stress": stress,
                     "model": str(model_path), "layers": layers}
-        if output.is_file() and manifest.is_file() and json.loads(manifest.read_text()) == expected:
-            return read_traces(output)
+        if monitoring:
+            expected.update(experiment=args.policy_key, cpus=args.cpus)
+        if output.is_file() and manifest.is_file():
+            saved = json.loads(manifest.read_text(encoding="utf-8"))
+            trace_digest = saved.pop("trace_sha256", None)
+            if saved == expected and (not monitoring or (
+                    activity_path.is_file() and
+                    json.loads(activity_path.read_text(encoding="utf-8"))["attempts"][-1]["accepted"] and
+                    sha_file(output) == trace_digest)):
+                return read_traces(output)
         log(f"{args.model} {label} ({len(requests)} requests)")
         with pending.open("w", encoding="utf-8") as stream, (directory / f"{label}.log").open("w") as errors:
-            result = subprocess.run(list(map(str, command)), stdout=stream, stderr=errors)
+            if monitoring:
+                from experiment_cpu import monitored_run
+                result = monitored_run(args, command, stream, errors, activity_path)
+            else:
+                result = subprocess.run(list(map(str, command)), stdout=stream, stderr=errors)
         if result.returncode:
             details = (directory / f"{label}.log").read_text(encoding="utf-8", errors="replace").splitlines()
             raise RuntimeError(f"Native run {label} failed ({result.returncode})\n" + "\n".join(details[-12:]))
         parsed = read_traces(pending)
-        expected_results = sum(64 if item[1] == "corpus" else 1 for item in requests)
+        expected_results = sum(64 if item[1] == "corpus" else int(item[1][7:]) if item[1].startswith("corpus-")
+                               else 1 for item in requests)
         if len(parsed[0]) != expected_results:
             raise RuntimeError(f"{label} returned {len(parsed[0])}/{expected_results} cases")
         pending.replace(output)
+        if monitoring:
+            expected["trace_sha256"] = sha_file(output)
         atomic_json(manifest, expected)
         return parsed
 
@@ -159,21 +178,36 @@ def read_traces(path):
             kind, *row = line.rstrip("\r\n").split("\t")
             if kind == "case":
                 current = {"case": row[0], "condition": row[1], "prefix": int(row[2])}
+                steps, details = [], {}
             elif kind == "op" and current is not None and len(row) == len(OP_FIELDS):
                 numbers = [int(value) for value in row[:5]] + [float(value) for value in row[5:]]
                 operations.append({**current, **dict(zip(OP_FIELDS, numbers))})
-            elif kind == "mp" and current is not None and len(row) in (len(MP_FIELDS), len(MP_FIELDS + MP_DECISION_FIELDS)):
+            elif kind == "mp" and current is not None and len(row) in (
+                    len(MP_FIELDS), len(MP_FIELDS + MP_DECISION_FIELDS),
+                    len(MP_FIELDS + MP_DECISION_FIELDS + MP_FEATURE_FIELDS)):
                 values = [int(value) for value in row[:3]] + [row[3], int(row[4])]
                 values += [float(value) for value in row[5:13]]
                 values += [int(value) for value in row[13:16]] + [float(row[16])]
                 if len(row) > len(MP_FIELDS):
-                    values += [row[17], float(row[18]), row[19]] + [int(value) for value in row[20:]]
-                operations.append({**current, **dict(zip(MP_FIELDS + MP_DECISION_FIELDS, values))})
+                    values += [row[17], float(row[18]), row[19]] + [int(value) for value in row[20:27]]
+                    values += [float(value) for value in row[27:]]
+                operations.append({**current, **dict(zip(MP_FIELDS + MP_DECISION_FIELDS + MP_FEATURE_FIELDS, values))})
+            elif kind == "step" and current is not None and len(row) == 5:
+                token, phase, busy = map(int, row[:3])
+                if token != len(steps):
+                    raise ValueError(f"Nonsequential decode steps in {path}")
+                steps.append(dict(token=token, phase=phase, controlled_contended=bool(busy),
+                                  monotonic_s=float(row[3]), decode_us=float(row[4])))
+            elif kind == "case-detail" and current is not None and len(row) == 2:
+                details = {"end_to_end_us": float(row[0]), "token_fingerprint": row[1]}
             elif kind == "result" and current is not None and len(row) == len(RESULT_FIELDS) + 2:
                 if current["case"] != row[0]:
                     raise ValueError(f"Mismatched native case in {path}")
                 numbers = list(map(float, row[1:-1]))
-                cases.append({**current, **dict(zip(RESULT_FIELDS, numbers)), "text_hex": row[-1]})
+                if details and len(steps) != int(numbers[2]):
+                    raise ValueError(f"Incomplete token latency trace in {path}")
+                cases.append({**current, **dict(zip(RESULT_FIELDS, numbers)), "text_hex": row[-1],
+                              **({"steps": steps, **details} if details else {})})
                 current = None
             else:
                 raise ValueError(f"Invalid native record in {path}")

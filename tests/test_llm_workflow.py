@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import llm_assets as assets
 import llm_experiment as experiment
 import multi_precision as multi
+import experiment_cpu as cpu
 
 
 class ModelSelection(unittest.TestCase):
@@ -100,18 +101,59 @@ class MultiPrecisionPolicy(unittest.TestCase):
             upper = max(0, slope * row["peak_rms"] + intercept) + policy["margin"]
             self.assertGreaterEqual(upper + 1e-12, row["joint_error"])
         line, item = multi.policy_text("host-key", [
-            dict(policy, layer=12, projection=1, hardware=0, precision="w3-a4")]).splitlines()
-        self.assertEqual(line, "nm-multi-v1 host-key")
+            dict(policy, layer=12, projection=1, hardware=0, precision="w3-a4")], 18, "peak_rms", .1).splitlines()
+        self.assertEqual(line, "nm-multi-v2 host-key 18 peak_rms 0.1")
         self.assertEqual(item.split()[:5], ["12", "1", "w3-a4", "0", "16"])
-        self.assertEqual(len(item.split()), 15)
+        self.assertEqual(len(item.split()), 17)
 
     def test_selected_prompt_sets_are_disjoint(self):
         for profile in multi.PROFILES.values():
-            calibration = multi.selected_prompts("calibration", profile["calibration_prompts"])
-            evaluation = multi.selected_prompts("evaluation", profile["evaluation_prompts"])
-            self.assertEqual(len(calibration), profile["calibration_prompts"])
-            self.assertEqual(len(evaluation), profile["evaluation_prompts"])
-            self.assertFalse({row["id"] for row in calibration} & {row["id"] for row in evaluation})
+            groups = multi.prompt_splits(profile, 4533)
+            self.assertEqual(groups, multi.prompt_splits(profile, 4533))
+            self.assertEqual(len(groups["fit"]), profile["calibration_prompts"])
+            self.assertEqual(len(groups["validation"]), profile["validation_prompts"])
+            self.assertEqual(len(groups["evaluation"]), profile["evaluation_prompts"])
+            ids = [{r["id"] for r in rows} for rows in groups.values()]
+            self.assertEqual(sum(map(len, ids)), len(set.union(*ids)))
+
+    def test_infeasibility_and_deterministic_ties(self):
+        candidates = [
+            dict(feature="peak_rms", k=5, estimated_projection_us=10, replay_feasible=True,
+                 native_feasible=True, native_decode_us=20),
+            dict(feature="peak_rms", k=1, estimated_projection_us=10, replay_feasible=True,
+                 native_feasible=True, native_decode_us=20),
+            dict(feature="a8_residual", k=1, estimated_projection_us=8, replay_feasible=False,
+                 native_feasible=False, native_decode_us=12),
+        ]
+        self.assertEqual([r["k"] for r in multi.replay_rank(candidates)], [1, 5])
+        self.assertEqual(multi.final_rank(candidates)["k"], 1)
+        self.assertIsNone(multi.final_rank(candidates[2:]))
+        self.assertEqual(multi.replay_rank(candidates[2:]), [])
+
+
+class ExperimentCPU(unittest.TestCase):
+    settings = dict(min_memory_mib=1024, max_idle_busy=.2, max_steal=.05, max_external=.1)
+    topology = {i: dict(node=0, socket=0, core=i // 2, siblings=[i - i % 2, i - i % 2 + 1])
+                for i in range(6)}
+
+    def test_cpu_selection_respects_allowed_mask_and_busy_sibling(self):
+        information = dict(topology=self.topology, allowed=[0, 2, 3, 4])
+        activity = {i: dict(busy=.04, steal=0) for i in range(6)}
+        activity[1]["busy"] = .75
+        samples = [dict(activity=activity, memory_mib=2000)] * 3
+        self.assertEqual(cpu.choose(information, samples, self.settings, 2), [2, 4])
+        self.assertIsNone(cpu.choose(information, samples, self.settings, 2, [0, 2]))
+        with self.assertRaisesRegex(ValueError, "allowed affinity"):
+            cpu.choose(information, samples, self.settings, 2, [1, 2])
+
+    def test_process_cpu_time_accounts_for_controlled_contention(self):
+        before = dict(time=1, cpu={2: (0, 0, 0), 3: (0, 0, 0)})
+        after = dict(time=2, cpu={2: (85, 15, 0), 3: (0, 100, 0)}, memory_mib=1500)
+        with patch.object(cpu.os, "sysconf", return_value=100):
+            own = cpu.interference(before, after, [2], 83, self.topology, self.settings)
+            external = cpu.interference(before, after, [2], 60, self.topology, self.settings)
+        self.assertEqual(own["reasons"], [])
+        self.assertEqual(external["reasons"], ["external_cpu"])
 
 
 class AllLayerModel(unittest.TestCase):

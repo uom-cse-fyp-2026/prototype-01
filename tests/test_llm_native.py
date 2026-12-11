@@ -211,20 +211,45 @@ def verify_multi(binary, source, deployment, folder, arch):
                 assert row["weight_error"] == 0 and row["activation_error"] == row["joint_error"]
 
     policy = folder / "multi-policy.txt"
-    policy.write_text("nm-multi-v1 fixture-machine\n0 0 w4-a4 0 16 0 999 0 0 0 0 0 0 0 40\n")
+    header = "nm-multi-v2 fixture-machine 40 peak_rms 0.1\n"
+    policy_rows = "".join(
+        f"0 {projection} {precision} {hardware} 16 0 999 0 0 0 0 0 {prediction} 0 {cost} 0 0\n"
+        for projection in (0, 1) for hardware in (0, 1)
+        for precision, prediction, cost in (("wfp32-afp32", 0, 10), ("w4-a4", .05, 5), ("w4-a8", .2, 1))
+    )
+    policy.write_text(header + policy_rows)
     flags = ["--multi-policy", str(policy)]
     _, default = native("multi-scored", variant_options)
-    _, stale = native("multi-scored", [*variant_options, *flags, "--multi-policy-key", "stale"])
-    _, missing = native("multi-scored", [*variant_options, "--multi-policy", str(folder / "missing.txt")])
-    for traces in (default, stale, missing):
-        assert all(row["fallback"] and row["precision"] == "wfp32-afp32" for row in traces)
-        assert {row["resident_variant_bytes"] for row in traces} == {WIDTH * FFN * 2 * 4}
-    native("multi-scored", [*variant_options, *flags, "--multi-policy-key", "fixture-machine"])
+    native("multi-scored", [*variant_options, *flags, "--multi-policy-key", "stale"], "calibration identity")
+    native("multi-scored", [*variant_options, "--multi-policy", str(folder / "missing.txt")], "Cannot read")
+    assert all(row["fallback"] and row["precision"] == "wfp32-afp32" for row in default)
+    assert {row["resident_variant_bytes"] for row in default} == {WIDTH * FFN * 2 * 4}
+    key = ["--multi-policy-key", "fixture-machine"]
+    _, runtime = native("multi-scored", [*variant_options, *flags, *key])
+    assert {row["precision"] for row in runtime} == {"wfp32-afp32"}
+    checked = subprocess.run([*base, "--mode", "multi-scored", *variant_options, *flags, *key],
+                             capture_output=True, text=True, check=True)
+    assert "calibrated k=40" in checked.stderr
+    measurements = folder / "replay-input.tsv"
+    # Two observations in one prompt followed by the first observation in another prompt.
+    packet = " ".join(["0 1"] * (2 * len(configs)))
+    measurements.write_text(f"0 0 0 3 {packet}\n0 0 1 3 {packet}\n1 0 0 3 {packet}\n")
+    replay_command = [binary, "--layers", "0", "--multi-replay", str(measurements), *flags, *key,
+                      "--combined-error-budget", "0.1", "--candidates", "1,40", "--replay-decisions", "1"]
+    replay = subprocess.check_output(replay_command, text=True)
+    assert replay == subprocess.check_output(replay_command, text=True)
+    choices = [line.split("\t") for line in replay.splitlines() if line.startswith("choice\t")]
+    for k, precision in (("1", "w4-a4"), ("40", "wfp32-afp32")):
+        selected = [row for row in choices if row[1] == k]
+        assert [row[5] for row in selected] == [precision] * 6
+        assert [row[8] for row in selected] == ["-", "-", precision, precision, "-", "-"]
+        assert all(int(row[7]).bit_count() == 2 for row in selected)
+    assert {row[5] for row in choices if row[1] == "40"} == {row["precision"] for row in runtime}
     native("multi-scored", [*variant_options, "--variant-memory-mib", "0"], "memory budget")
     native("multi-forced", ["--variant-dir", str(folder), "--variant-id", "other", "--precision", "w3-a4"],
            "variant identity")
     native("multi-forced", ["--precision", "w5-a4"], "Unknown precision configuration")
-    policy.write_text(policy.read_text() + "0 0 w4-a4 0 16 0 999 0 0 0 0 0 0 0 40\n")
+    policy.write_text(header + policy_rows + policy_rows.splitlines(keepends=True)[0])
     native("multi-scored", [*variant_options, *flags, "--multi-policy-key", "fixture-machine"], "Duplicate")
     print("qwen3: all 21 forced and paired-probe paths, legacy equality, variant loading and fallback verified")
 

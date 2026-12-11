@@ -354,7 +354,7 @@ def variant_recipe(alias, deployment_manifest):
             "layers": config["projections"], "hidden": config["hidden"], "ffn": config["intermediate"]}
 
 
-def prepare_variants(alias, deployment_manifest):
+def prepare_variants(alias, deployment_manifest, *, measure_preparation=False):
     config = MODELS[alias]
     recipe = variant_recipe(alias, deployment_manifest)
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
@@ -362,6 +362,7 @@ def prepare_variants(alias, deployment_manifest):
     manifest_path = directory / "variants.json"
     names = [f"{weight}.gguf" for weight in WEIGHT_VARIANTS]
     with locked(directory / "variants.lock"):
+        cached = None
         if manifest_path.is_file():
             stored = json.loads(manifest_path.read_text(encoding="utf-8"))
             if (stored["recipe"] == recipe and set(stored["assets"]) == set(names) and
@@ -369,19 +370,40 @@ def prepare_variants(alias, deployment_manifest):
                         (directory / name).stat().st_size == stored["assets"][name]["bytes"] and
                         (directory / name).stat().st_mtime_ns == stored["assets"][name]["mtime_ns"]
                         for name in names)):
-                return directory, stored
+                cached = stored
+        time_available = Path("/usr/bin/time").is_file()
+        if cached and (not measure_preparation or not time_available or
+                       all(cached.get("offline_preparation_peak_rss_bytes", {}).get(stage) is not None
+                           for stage in ("export", "pack"))):
+            return directory, cached
         snapshot = request_snapshot(alias)
         source = source_tree()
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
             staging = Path(temporary)
             selected = staging / "original-f32.gguf"
-            run([model_python(convert=True), __file__, "_export-projections", alias, snapshot, selected, source])
-            run([BINARY, "--pack-variants", selected, "--variant-dir", staging,
-                 "--variant-id", key, "--layers", ",".join(map(str, config["projections"])),
-                 "--width", config["hidden"], "--ffn-width", config["intermediate"]])
-            for name in names:
-                publish_gguf(staging / name, directory / name)
-        manifest = {"id": key, "recipe": recipe, "assets": {
+            stages = {
+                "export": [model_python(convert=True), __file__, "_export-projections", alias, snapshot, selected, source],
+                "pack": [BINARY, "--pack-variants", selected, "--variant-dir", staging,
+                         "--variant-id", key, "--layers", ",".join(map(str, config["projections"])),
+                         "--width", config["hidden"], "--ffn-width", config["intermediate"]],
+            }
+            rss = {}
+            for stage, command in stages.items():
+                peak = staging / f"{stage}.rss"
+                if time_available:
+                    run(["/usr/bin/time", "-f", "%M", "-o", peak, *command])
+                    rss[stage] = int(peak.read_text(encoding="ascii").strip()) * 1024
+                else:
+                    run(command)
+                    rss[stage] = None
+            if not cached:
+                for name in names:
+                    publish_gguf(staging / name, directory / name)
+        if cached:
+            cached["offline_preparation_peak_rss_bytes"] = rss
+            atomic_json(manifest_path, cached)
+            return directory, cached
+        manifest = {"id": key, "recipe": recipe, "offline_preparation_peak_rss_bytes": rss, "assets": {
             name: {"bytes": (directory / name).stat().st_size, "mtime_ns": (directory / name).stat().st_mtime_ns,
                    "sha256": sha_file(directory / name)}
             for name in names}}

@@ -190,7 +190,7 @@ struct Policy {
     double weight_slope = 0, weight_intercept = 0;
     double activation_slope = 0, activation_intercept = 0;
     double joint_slope = 0, joint_intercept = 0, margin = 0;
-    double cost_us = 0;
+    double cost_us = 0, inspection_us = 0, prepare_us = 0;
 
     double joint_upper(double feature) const {
         return std::max(0.0, joint_slope * feature + joint_intercept) + margin;
@@ -246,6 +246,20 @@ Decision select(const Policies & policies, const std::array<bool, precisions.siz
 struct alignas(64) Stats {
     double dispatch_us = 0, kernel_us = 0;
     double reference = 0, weight_error = 0, activation_error = 0, joint_error = 0;
+    Clock::time_point dispatch_start{}, kernel_start{}, kernel_end{};
+};
+
+struct DispatchHistory {
+    double steady = 0, switched = 0;
+
+    void observe(double dispatch, bool transition) {
+        auto & value = transition ? switched : steady;
+        value = value > 0 ? .875 * value + .125 * dispatch : dispatch;
+    }
+
+    double penalty() const {
+        return steady > 0 ? std::max(0.0, switched - steady) : 0;
+    }
 };
 
 struct Layer {
@@ -257,7 +271,8 @@ struct Layer {
     int previous_choice[2]{-1, -1};
     int workers[2]{};
     double feature = 0, feature_us = 0, inspect_us = 0, prepare_us[2]{};
-    double steady_dispatch[2]{}, switched_dispatch[2]{};
+    double peak_rms = 0, residual = -1, residual_us = 0, residual_quant_us = 0, transition_cost[2]{};
+    DispatchHistory dispatch[2]{};
     Decision choice[2]{};
     Policies policy[2]{};
     std::array<const Matrix *, weight_count> weight[2]{};
@@ -268,11 +283,15 @@ struct Layer {
 struct Runtime {
     Options options;
     int forced = reference_id, token = 0;
+    int k = 0;
+    bool use_residual = false;
     unsigned loaded_mask = 0;
     WeightRegistry weights;
     std::array<std::unique_ptr<Layer>, max_layers> layers;
     std::array<bool, precisions.size()> available{};
     std::array<Layout, precisions.size()> layout{};
+    Policies inspection_fixture{};
+    std::array<bool, precisions.size()> inspection_available{};
 };
 
 std::unique_ptr<Runtime> runtime;
@@ -282,19 +301,22 @@ std::unique_ptr<Runtime> runtime;
     std::abort();
 }
 
+bool stressed_input(const Options & options) {
+    return options.stress != "clean" && (options.mode == Mode::probe || options.paired_audit);
+}
+
 void read_policy(Runtime & next) {
     if (next.options.policy.empty()) return;
     std::ifstream input(next.options.policy);
-    if (!input) {
-        std::fprintf(stderr, "Multi-precision calibration unavailable; using FP32 fallback\n");
-        return;
-    }
-    std::string header;
-    if (!std::getline(input, header) || next.options.policy_key.empty() ||
-        header != "nm-multi-v1 " + next.options.policy_key) {
-        std::fprintf(stderr, "Incompatible multi-precision calibration identity; using FP32 fallback\n");
-        return;
-    }
+    std::string header, schema, key, feature, trailing;
+    double budget;
+    if (!std::getline(input, header)) throw std::runtime_error("Cannot read multi-precision calibration");
+    std::istringstream fields(header);
+    if (!(fields >> schema >> key >> next.k >> feature >> budget) || fields >> trailing ||
+        schema != "nm-multi-v2" || key != next.options.policy_key || next.k < 1 || next.k > 1024 ||
+        (feature != "peak_rms" && feature != "a8_residual") || budget != next.options.error_budget)
+        throw std::runtime_error("Incompatible multi-precision calibration identity, k, feature or budget");
+    next.use_residual = feature == "a8_residual";
     for (std::string line; std::getline(input, line);) {
         std::istringstream row(line);
         int layer, projection, hardware;
@@ -302,20 +324,26 @@ void read_policy(Runtime & next) {
         Policy p;
         if (!(row >> layer >> projection >> precision >> hardware >> p.samples >> p.low >> p.high >>
               p.weight_slope >> p.weight_intercept >> p.activation_slope >> p.activation_intercept >>
-              p.joint_slope >> p.joint_intercept >> p.margin >> p.cost_us) || row >> trailing ||
+              p.joint_slope >> p.joint_intercept >> p.margin >> p.cost_us >> p.inspection_us >>
+              p.prepare_us) || row >> trailing ||
             layer < 0 || layer >= max_layers || !next.layers[layer] || projection < 0 || projection > 1 ||
             hardware < 0 || hardware > 1 || p.samples < min_samples || p.low < 0 || p.low > p.high ||
-            p.margin < 0 || p.cost_us <= 0) {
+            p.margin < 0 || p.cost_us <= 0 || p.inspection_us < 0 || p.prepare_us < 0) {
             throw std::runtime_error("Malformed multi-precision calibration row");
         }
         const double values[] = {p.low, p.high, p.weight_slope, p.weight_intercept, p.activation_slope,
-                                 p.activation_intercept, p.joint_slope, p.joint_intercept, p.margin, p.cost_us};
+                                 p.activation_intercept, p.joint_slope, p.joint_intercept, p.margin,
+                                 p.cost_us, p.inspection_us, p.prepare_us};
         if (!std::all_of(std::begin(values), std::end(values), [](double v) { return std::isfinite(v); }))
             throw std::runtime_error("Nonfinite multi-precision calibration");
         auto & entry = next.layers[layer]->policy[projection][precision_id(precision)][hardware];
         if (entry.samples) throw std::runtime_error("Duplicate multi-precision calibration row");
         entry = p;
     }
+}
+
+double inspection_cost(const Policies & policies, int hardware) {
+    return hardware >= 0 && hardware < 2 ? policies[reference_id][hardware].inspection_us : 0;
 }
 
 void prepare(ggml_tensor * dst, int, int, void * userdata) {
@@ -336,7 +364,7 @@ void prepare(ggml_tensor * dst, int, int, void * userdata) {
     }
     const float * x = raw;
     const auto start = Clock::now();
-    if (probe && state.options.stress != "clean") {
+    if (stressed_input(state.options)) {
         for (int i = 0; i < width; ++i) {
             float value = raw[i];
             if (state.options.stress == "spike" && (i * 31 + state.token * 17) % 197 == 0)
@@ -354,25 +382,47 @@ void prepare(ggml_tensor * dst, int, int, void * userdata) {
             peak = std::max(peak, std::abs(double(x[i])));
         }
     }
-    layer.feature = peak / std::max(std::sqrt(sum / width), norm_floor);
+    const double norm = std::max(std::sqrt(sum), norm_floor);
+    layer.peak_rms = peak / std::max(std::sqrt(sum / width), norm_floor);
+    layer.residual = -1;
+    layer.residual_us = 0;
+    layer.residual_quant_us = 0;
+    if (probe || (scored && state.use_residual)) {
+        const auto residual_start = Clock::now();
+        layer.x.prepare(Layout::q8k, x, width, false);
+        layer.residual_quant_us = elapsed(residual_start);
+        double squared = 0;
+        for (int i = 0; i < width; ++i) {
+            const auto & block = layer.x.q8k[i / QK_K];
+            const double delta = x[i] - block.d * block.qs[i % QK_K];
+            squared += delta * delta;
+        }
+        layer.residual = std::sqrt(squared) / norm;
+        layer.residual_us = elapsed(residual_start);
+    }
+    layer.feature = state.use_residual ? layer.residual : layer.peak_rms;
     layer.feature_us = scored || probe ? elapsed(start) : 0;
-    layer.hardware = scored ? nm_llm::sampled_hardware() : -1;
-    const double inspection_cost = (layer.inspect_us > 0 ? layer.inspect_us : elapsed(start)) * .5;
+    layer.hardware = nm_llm::sampled_hardware();
     std::array<int, layout_count> uses{};
     std::array<bool, layout_count> expand{};
     for (int p = 0; p < 2; ++p) {
+        if (probe) {
+            // Price a full candidate scan with budget-feasible cells in calibration traces.
+            const auto measured = select(state.inspection_fixture, state.inspection_available, 0,
+                                         layer.peak_rms, 1, 1 + (state.token & 15));
+            if (measured.fallback) invalid("invalid inspection timing fixture");
+        }
         if (scored && layer.previous[p] >= 0) {
             double observed = 0;
             for (int i = 0; i < layer.workers[p]; ++i)
                 observed = std::max(observed, layer.stats[p][i].dispatch_us);
-            auto & time = layer.transition[p] ? layer.switched_dispatch[p] : layer.steady_dispatch[p];
-            time = time > 0 ? .875 * time + .125 * observed : observed;
+            layer.dispatch[p].observe(observed, layer.transition[p]);
         }
-        const double transition_cost = layer.steady_dispatch[p] > 0 ?
-            std::max(0.0, layer.switched_dispatch[p] - layer.steady_dispatch[p]) : 0;
+        layer.transition_cost[p] = layer.dispatch[p].penalty();
         layer.choice[p] = scored ? select(layer.policy[p], state.available, layer.hardware,
-                                          layer.feature, state.options.error_budget, state.options.k,
-                                          inspection_cost, layer.previous[p], transition_cost)
+                                          layer.feature, state.options.error_budget, state.k,
+                                          inspection_cost(layer.policy[p], layer.hardware), layer.previous[p],
+                                          layer.transition_cost[p])
                                  : Decision{state.forced, 0, false, "none"};
         const int id = layer.choice[p].id;
         const auto layout = state.layout[id];
@@ -387,7 +437,11 @@ void prepare(ggml_tensor * dst, int, int, void * userdata) {
     for (std::size_t i = 1; i < uses.size(); ++i) {
         if (!uses[i]) continue;
         const auto begin = Clock::now();
-        layer.x.prepare(static_cast<Layout>(i), x, width, expand[i]);
+        if (i == index(Layout::q8k) && scored && state.use_residual) {
+            if (expand[i]) layer.x.unpack(Layout::q8k, layer.x.expanded[i].data(), width);
+        } else {
+            layer.x.prepare(static_cast<Layout>(i), x, width, expand[i]);
+        }
         prep[i] = elapsed(begin) / uses[i];
     }
     for (int p = 0; p < 2; ++p) layer.prepare_us[p] = prep[index(state.layout[layer.choice[p].id])];
@@ -408,7 +462,7 @@ template<int projection>
 void project(ggml_tensor * dst, int worker, int workers, void * userdata) {
     auto & layer = *static_cast<Layer *>(userdata);
     const auto & state = *runtime;
-    if (state.options.mode == Mode::scored) nm_llm::register_worker(worker);
+    nm_llm::register_worker(worker);
     if (worker == 0) {
         ++layer.projected[projection];
         layer.workers[projection] = workers;
@@ -422,8 +476,7 @@ void project(ggml_tensor * dst, int worker, int workers, void * userdata) {
         *layer.weight[projection][static_cast<std::size_t>(precision.weight)];
     if (!weights.data) invalid("missing selected weight matrix");
     const auto * clean = static_cast<const float *>(dst->src[1]->data);
-    const bool probe = state.options.mode == Mode::probe;
-    const auto * raw = probe && state.options.stress != "clean" ? layer.x.shadow.data() : clean;
+    const auto * raw = stressed_input(state.options) ? layer.x.shadow.data() : clean;
     const auto * floating = layer.x.floating(layout, raw);
     auto * output = static_cast<float *>(dst->data);
     const auto first = weights.rows * worker / workers;
@@ -436,6 +489,8 @@ void project(ggml_tensor * dst, int worker, int workers, void * userdata) {
     const auto * packed = integer ? layer.x.packed(layout) : nullptr;
     stats.dispatch_us = elapsed(dispatch);
     const auto start = Clock::now();
+    stats.dispatch_start = dispatch;
+    stats.kernel_start = start;
     if (integer) {
         for (auto row = first; row < last; ++row)
             dot(weights.width, output + row, 0, weights.row(row), 0, packed, 0, 1);
@@ -445,7 +500,8 @@ void project(ggml_tensor * dst, int worker, int workers, void * userdata) {
     }
     for (auto row = first; row < last; ++row)
         if (!std::isfinite(output[row])) invalid("nonfinite projection output");
-    stats.kernel_us = elapsed(start);
+    stats.kernel_end = Clock::now();
+    stats.kernel_us = std::chrono::duration<double, std::micro>(stats.kernel_end - start).count();
     layer.stats[projection][worker] = stats;
 }
 
@@ -462,7 +518,7 @@ void evaluate(ggml_tensor * dst, int worker, int workers, void * userdata) {
     const auto & fp32 = *layer.weight[projection][static_cast<std::size_t>(Weight::fp32)];
     const auto * clean = static_cast<const float *>(dst->src[1]->data);
     const bool probe = state.options.mode == Mode::probe;
-    const auto * raw = probe && state.options.stress != "clean" ? layer.x.shadow.data() : clean;
+    const auto * raw = stressed_input(state.options) ? layer.x.shadow.data() : clean;
     const auto * floating = layer.x.floating(layout, raw);
     const auto * joint_output = static_cast<const float *>(dst->src[3]->data);
     auto * output = static_cast<float *>(dst->data);
@@ -507,14 +563,23 @@ void evaluate(ggml_tensor * dst, int worker, int workers, void * userdata) {
 void configure(const Options & options, const std::vector<int> & layers) {
     if (layers.empty() || options.width <= 0 || options.width > max_width || options.width % QK_K ||
         options.rows <= 0 || !std::isfinite(options.error_budget) || options.error_budget < 0 ||
-        options.error_budget > 1 || options.k < 0 || options.k > 1024 ||
-        (options.paired_audit && (options.mode != Mode::scored || !options.observe_error)) ||
+        options.error_budget > 1 || (options.paired_audit && !options.observe_error) ||
         (options.stress != "clean" &&
-         (options.mode != Mode::probe || (options.stress != "spike" && options.stress != "mixed")))) {
+         (!stressed_input(options) || (options.stress != "spike" && options.stress != "mixed")))) {
         throw std::runtime_error("Invalid multi-precision dimensions, quality budget, k or stress");
     }
     auto next = std::make_unique<Runtime>();
     next->options = options;
+    if (options.mode == Mode::probe) {
+        next->inspection_available.fill(true);
+        for (std::size_t i = 0; i < precisions.size(); ++i) {
+            auto & point = next->inspection_fixture[i][0];
+            point.samples = min_samples;
+            point.high = max_width;
+            point.cost_us = 1 + i;
+            point.joint_slope = 1.0 / (max_width * (1 + i));
+        }
+    }
     const bool scored = options.mode == Mode::scored;
     if (!scored) next->forced = precision_id(options.precision);
     const auto forced_weight = precisions[next->forced].weight;
@@ -526,7 +591,12 @@ void configure(const Options & options, const std::vector<int> & layers) {
         next->layers[layer] = std::make_unique<Layer>();
         next->layers[layer]->id = layer;
     }
-    if (scored) read_policy(*next);
+    if (scored) {
+        read_policy(*next);
+        if (!options.policy.empty())
+            std::fprintf(stderr, "Multi-precision calibrated k=%d, feature=%s\n", next->k,
+                         next->use_residual ? "a8_residual" : "peak_rms");
+    }
     std::array<bool, weight_count> loaded{};
     loaded[static_cast<std::size_t>(Weight::w4)] = true;
     for (std::size_t i = 0; i < weight_count; ++i) {
@@ -589,12 +659,105 @@ void list_precisions() {
                     layout_name(activation_layout(p)), integer_kernel(p) ? "GGML integer dot" : "MLIR FP32 dot");
 }
 
+void replay(const Options & options, const std::vector<int> & layers, const std::string & observations,
+            const std::vector<int> & candidates, bool decisions) {
+    Runtime state;
+    state.options = options;
+    for (int layer : layers) {
+        if (layer < 0 || layer >= max_layers || state.layers[layer])
+            throw std::runtime_error("Invalid replay layers");
+        state.layers[layer] = std::make_unique<Layer>();
+    }
+    read_policy(state);
+    state.available.fill(true);
+    for (std::size_t i = 0; i < precisions.size(); ++i)
+        state.layout[i] = activation_layout(precisions[i]);
+    struct Trial {
+        int k;
+        int previous[max_layers][2]{};
+        DispatchHistory dispatch[max_layers][2]{};
+        double time = 0, error = 0, maximum = 0;
+        std::size_t violations = 0, fallbacks = 0, switches = 0;
+        void reset() {
+            for (auto & pair : previous) pair[0] = pair[1] = -1;
+            for (auto & pair : dispatch) pair[0] = pair[1] = {};
+        }
+    };
+    std::vector<Trial> trials;
+    for (int k : candidates) {
+        if (k < 1 || k > 1024) throw std::runtime_error("Invalid replay k");
+        trials.push_back({k});
+    }
+    if (trials.empty()) throw std::runtime_error("Missing replay candidates");
+    std::ifstream input(observations);
+    if (!input) throw std::runtime_error("Cannot open replay observations");
+    int before = -1, scenario, layer, hardware;
+    double feature;
+    std::size_t count = 0;
+    while (input >> scenario) {
+        if (!(input >> layer >> hardware >> feature) || scenario < before ||
+            layer < 0 || layer >= max_layers || !state.layers[layer] ||
+            hardware < 0 || hardware > 1 || !std::isfinite(feature) || feature < 0)
+            throw std::runtime_error("Invalid replay observation");
+        double error[2][precisions.size()], dispatch[2][precisions.size()];
+        for (int p = 0; p < 2; ++p) {
+            for (std::size_t i = 0; i < precisions.size(); ++i) {
+                if (!(input >> error[p][i] >> dispatch[p][i]) || !std::isfinite(error[p][i]) ||
+                    !std::isfinite(dispatch[p][i]) || error[p][i] < 0 || dispatch[p][i] < 0)
+                    throw std::runtime_error("Invalid replay measurement");
+            }
+        }
+        for (auto & trial : trials) {
+            if (scenario != before) trial.reset();
+            int ids[2];
+            double prepare[2];
+            for (int p = 0; p < 2; ++p) {
+                auto & previous = trial.previous[layer][p];
+                auto & history = trial.dispatch[layer][p];
+                const auto & policies = state.layers[layer]->policy[p];
+                const auto choice = select(policies, state.available, hardware, feature, options.error_budget,
+                                           trial.k, inspection_cost(policies, hardware), previous, history.penalty());
+                const auto & point = policies[choice.id][hardware];
+                if (!point.samples) throw std::runtime_error("Replay requires a calibrated FP32 fallback cost");
+                const bool switched = previous >= 0 && previous != choice.id;
+                trial.time += point.cost_us + inspection_cost(policies, hardware) +
+                              (switched ? history.penalty() : 0);
+                const double actual = error[p][choice.id];
+                trial.error += actual;
+                trial.maximum = std::max(trial.maximum, actual);
+                trial.violations += actual > options.error_budget;
+                trial.fallbacks += choice.fallback;
+                trial.switches += switched;
+                if (decisions)
+                    std::printf("choice\t%d\t%d\t%d\t%d\t%s\t%.17g\t%u\t%s\n", trial.k, scenario, layer, p,
+                                precisions[choice.id].name, choice.predicted, choice.eligible,
+                                previous < 0 ? "-" : precisions[previous].name);
+                ids[p] = choice.id;
+                prepare[p] = point.prepare_us;
+                previous = choice.id;
+                history.observe(dispatch[p][choice.id], switched);
+            }
+            if (state.layout[ids[0]] == state.layout[ids[1]])
+                trial.time -= std::min(prepare[0], prepare[1]);
+        }
+        before = scenario;
+        count += 2;
+    }
+    if (!input.eof() || !count) throw std::runtime_error("Incomplete replay observations");
+    for (const auto & trial : trials)
+        std::printf("search\t%d\t%zu\t%.17g\t%.17g\t%.17g\t%zu\t%zu\t%zu\n", trial.k, count, trial.time,
+                    trial.error / count, trial.maximum, trial.violations, trial.fallbacks, trial.switches);
+}
+
 void begin_token(int token) {
     runtime->token = token;
     for (auto & layer : runtime->layers) if (layer) {
         layer->prepared = false;
         layer->projected[0] = layer->projected[1] = false;
-        if (token < 0) layer->previous[0] = layer->previous[1] = -1;
+        if (token < 0) {
+            layer->previous[0] = layer->previous[1] = -1;
+            layer->dispatch[0] = layer->dispatch[1] = {};
+        }
     }
 }
 
@@ -632,6 +795,8 @@ void report() {
     for (const auto & layer : runtime->layers) if (layer && layer->prepared) {
         for (int p = 0; p < 2; ++p) {
             Stats sum;
+            auto first_dispatch = Clock::time_point::max(), first_kernel = Clock::time_point::max();
+            auto last_kernel = Clock::time_point::min();
             for (int i = 0; i < layer->workers[p]; ++i) {
                 const auto & part = layer->stats[p][i];
                 sum.kernel_us = std::max(sum.kernel_us, part.kernel_us);
@@ -640,20 +805,27 @@ void report() {
                 sum.weight_error += part.weight_error;
                 sum.activation_error += part.activation_error;
                 sum.joint_error += part.joint_error;
+                first_dispatch = std::min(first_dispatch, part.dispatch_start);
+                first_kernel = std::min(first_kernel, part.kernel_start);
+                last_kernel = std::max(last_kernel, part.kernel_end);
             }
             const double norm = std::max(std::sqrt(sum.reference), norm_floor);
             const auto error = [&](double value) { return observed ? std::sqrt(value) / norm : -1; };
             const auto & choice = layer->choice[p];
             const auto previous = layer->previous_choice[p];
-            std::printf("mp\t%d\t%d\t%d\t%s\t%d\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\t%d\t%zu\t%d\t%.9g"
-                        "\t%s\t%.9g\t%s\t%u\t%u\t%u\t%u\t%u\t%u\t%u\n",
-                        runtime->token, layer->id, p, precisions[choice.id].name, layer->hardware, layer->feature,
+            std::printf("mp\t%d\t%d\t%d\t%s\t%d\t%.17g\t%.17g\t%.17g\t%.17g\t%.9g\t%.9g\t%.9g\t%.9g\t%d\t%zu\t%d\t%.17g"
+                        "\t%s\t%.9g\t%s\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%.17g\t%.9g\t%.9g\t%.9g\t%.9g\t%.9g\n",
+                        runtime->token, layer->id, p, precisions[choice.id].name, layer->hardware, layer->peak_rms,
                         error(sum.weight_error), error(sum.activation_error), error(sum.joint_error),
                         layer->prepare_us[p], layer->inspect_us * .5, sum.dispatch_us, sum.kernel_us,
                         layer->transition[p], runtime->weights.bytes(), choice.fallback, choice.predicted,
                         previous < 0 ? "-" : precisions[previous].name, layer->feature_us * .5, choice.reason,
                         runtime->loaded_mask, choice.calibrated, choice.eligible, choice.unloaded,
-                        choice.no_policy, choice.out_of_range, choice.error_budget);
+                        choice.no_policy, choice.out_of_range, choice.error_budget, layer->residual,
+                        layer->residual_us * .5, layer->transition_cost[p],
+                        std::chrono::duration<double, std::micro>(first_kernel - first_dispatch).count(),
+                        std::chrono::duration<double, std::micro>(last_kernel - first_dispatch).count(),
+                        layer->residual_quant_us * .5);
         }
     }
 }

@@ -23,7 +23,6 @@ struct Options {
     int rows;
     std::size_t budget;
     double error_budget;
-    int k;
     bool observe_error;
     bool paired_audit;
     bool all_layers;
@@ -31,6 +30,8 @@ struct Options {
 
 void configure(const Options & options, const std::vector<int> & layers);
 void list_precisions();
+void replay(const Options & options, const std::vector<int> & layers, const std::string & observations,
+            const std::vector<int> & candidates, bool decisions);
 void begin_token(int token);
 bool ready(int count);
 void require_coverage(int count);

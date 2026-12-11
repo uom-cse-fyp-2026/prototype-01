@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <thread>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace nm_llm {
@@ -94,6 +95,12 @@ double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 }
 
+int64_t thread_cpu_us() {
+    timespec stamp{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &stamp)) return 0;
+    return int64_t(stamp.tv_sec) * 1000000 + stamp.tv_nsec / 1000;
+}
+
 int64_t available_memory() {
     std::ifstream file("/proc/meminfo");
     std::string key;
@@ -114,7 +121,7 @@ void watch_hardware() {
     int candidate = -1;
     int repeats = 0;
     while (!stop.load()) {
-        const auto sample_start = Clock::now();
+        const auto sample_start = thread_cpu_us();
         uint64_t run_ns = 0, wait_ns = 0;
         std::size_t count = 0;
         for (std::size_t i = 0; i < tids.size(); ++i) {
@@ -144,7 +151,7 @@ void watch_hardware() {
         else { candidate = next; repeats = 1; }
         if (next < 0 || next == 2 || repeats >= 2) pressure.store(next);
         last_update.store(clock_ms());
-        monitor_total_us.fetch_add(static_cast<int64_t>(elapsed(sample_start)));
+        monitor_total_us.fetch_add(std::max(int64_t{0}, thread_cpu_us() - sample_start));
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
 }
@@ -390,7 +397,7 @@ void configure(Mode selected, const std::vector<int> & enabled, int threads,
             layer->has_scoring[item.projection] = true;
         }
     }
-    if (mode == Mode::adaptive || mode == Mode::scored || mode == Mode::multi_scored || probing()) {
+    if (mode == Mode::adaptive || mode == Mode::scored || multi_mode() || probing()) {
         monitor = std::thread(watch_hardware);
     }
 }

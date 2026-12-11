@@ -6,54 +6,70 @@ The official checkpoint is Qwen/Qwen3-0.6B at revision `c1899de289a04d12100db370
 
 ## Run on the Linux VM
 
-After these changes are committed and available on GitHub, switch to `All-layer-adaptation` from the Linux checkout. The runner requires x86-64 with AVX2, FMA, F16C and BMI2. The build disables AVX-512, VNNI and AMX. Plan for the checkpoint, BF16 and deployment GGUFs, a toolchain and temporary conversion files. Use the same thread count for calibration and evaluation.
+Run from the Linux checkout of `All-layer-adaptation` once it contains these changes. The CPU path requires AVX2, FMA, F16C, and BMI2. The report generator uses matplotlib in the same Python environment as `nm`.
 
 ```bash
 cd ~/prototype-01
-git fetch origin
 git switch All-layer-adaptation
-git pull --ff-only
-lscpu
-df -h .
-free -h
 just setup
 just build --model qwen3-0.6b
+```
+
+Setup and build run through tmux. Wait for both jobs to finish successfully using `just status` and `just logs`. Then run the VM tests and plan the quick experiment.
+
+```bash
+source ./env.sh
+"$NM_PYTHON" -m pip --version >/dev/null 2>&1 || "$NM_PYTHON" -m ensurepip
+"$NM_PYTHON" -m pip install matplotlib
 just test
-bash ./nm llm-multi validate
+just test-llm
+bash ./nm llm-multi plan --profile quick --threads 8
+quick_run="results/llm-multi/qwen3-0.6b-quick-$(date -u +%Y%m%dT%H%M%SZ)"
+bash ./nm llm-multi quick --threads 8 --results "$quick_run"
 ```
 
-`just setup` and `just build` run through tmux. Wait for each job to finish successfully before continuing. Use `just status` and `just logs` to inspect the job. The `validate` command runs without model downloads. It checks all 21 kernels and exercises a synthetic Qwen3 decoder with 28 blocks, two projections per block, and explicit prefill and decode coverage checks.
-
-Run the quick profile in one command after validation.
+Run the research profile in a separate results directory. The planning command estimates decode hours from the assumed token rate and the configured workload. Audits, CPU waiting, prefill, and retries add wall time. Set `--estimated-decode-tps` using the VM quick measurements.
 
 ```bash
-bash ./nm llm-multi quick --model qwen3-0.6b --threads 8 \
-  --results results/llm-multi/qwen3-0.6b-quick
+bash ./nm llm-multi plan --profile full --threads 8 --estimated-decode-tps 10
+full_run="results/llm-multi/qwen3-0.6b-full-$(date -u +%Y%m%dT%H%M%SZ)"
+bash ./nm llm-multi calibrate --profile full --threads 8 --results "$full_run"
+bash ./nm llm-multi benchmark --profile full --threads 8 --results "$full_run"
+bash ./nm llm-multi analyze --results "$full_run"
 ```
 
-The same stages can run individually.
+Use the same flags and results directory to resume. A successful run is identified by the model revision, model and variant hashes, native binary and source hashes, Git commit, prompt split, candidate grid, hardware allocation, monitoring thresholds, and profile. Its stages reuse validated native traces and reject a mismatched experiment identity. Use a new directory when changing an experiment setting or transferring the run to a different CPU allocation. If matplotlib is unavailable, the benchmark still writes measured data and tables. Install it and rerun `analyze` for the plots.
 
-```bash
-bash ./nm llm-multi prepare --model qwen3-0.6b
-run=results/llm-multi/qwen3-0.6b-quick
-bash ./nm llm-multi validate-model --model qwen3-0.6b --threads 8 --results "$run"
-bash ./nm llm-multi calibrate --model qwen3-0.6b --threads 8 --results "$run"
-bash ./nm llm-multi benchmark --model qwen3-0.6b --threads 8 --results "$run"
-bash ./nm llm-multi analyze --results "$run"
-```
+With GNU time installed, `bash ./nm llm-multi prepare --measure-preparation` records missing export and packing RSS for an existing variant cache using temporary files.
 
-Run the extended profile with the separate results directory below.
+The quick profile has four fitting prompts, four calibration-validation prompts, and three held-out timing prompts. The full profile has 36 fitting prompts, 27 calibration-validation prompts, and 45 held-out timing prompts, with five randomized timing sessions in each hardware condition. Clean, spike, and mixed versions of a prompt stay in its assigned split. The quick profile also checks all 21 configurations and the fallback against the actual model before calibrating. The standalone native VM tests check all 56 projections per decode step on a synthetic all-layer decoder.
 
-```bash
-bash ./nm llm-multi full --model qwen3-0.6b --threads 8 \
-  --results results/llm-multi/qwen3-0.6b-full
-```
+Agree on a model-quality threshold and any peak RSS limit before calibration if those limits are part of the research comparison. Pass `--max-relative-perplexity-increase` as a fraction above the BF16 reference, and `--peak-memory-mib` in MiB on both commands. With no agreed quality threshold, the report presents perplexity as a trade-off and uses local error and memory to assess eligibility. `--variant-memory-mib` caps additional resident tensor payload and defaults to 1536 MiB.
 
-The quick profile runs the synthetic checks and one-token checkpoint smoke tests for each precision and the multi-scored fallback before calibration. Checkpoint validation requires each of those tokens to execute all 56 projections. Calibration uses four prompts with eight teacher-forced tokens each in both idle and contended conditions. The quick profile also uses one of those prompts for each stress distribution. This gives each precision, projection, and hardware condition 32 distinct clean calibration inputs, above the minimum of 16. The full policy grid contains 2352 cells.
+## Calibration methodology
 
-Timing uses three disjoint held-out prompts with eight tokens each, two repetitions, and idle and contended workloads. The 25 timing modes cover stock, the original guard and binary scored inspectors, each of the 21 forced configurations, and multi-scored execution. The existing W4/AFP32 and W4/A8 paths appear once each among the forced results. The full profile uses larger samples, transition workloads, and held-out stress measurements. Both profiles discard a warm-up for each timing process. Progress prints completed batches, elapsed time, and a phase ETA based on newly measured batches. Resume with the same model, settings, binary, host, and results directory to reuse completed traces and published calibration policies.
+The earlier Pareto inspector fits a residual-based line for its binary FP32/A8 decision and ranks k by speed subject to a floor on one minus mean projection error. This experiment searches the same grid of 13 values. It fits a separate weight-only, activation-only, and joint error predictor for each layer, projection, precision, and hardware condition. Peak-to-RMS and Q8_K residual are compared on the independent calibration-validation prompts. The residual is shared between gate and up and its Q8_K representation is reused when selected. The workflow records prediction error, coverage, false-safe and false-rejection counts, and measured feature time before choosing a predictor.
 
-The default combined projection error budget is `--combined-error-budget 0.10`, an exploratory 10% relative L2 limit against original checkpoint weights. The legacy guard retains its existing 3% activation-only criterion. To change the experimental budget, supply the same value in calibration and benchmarking or use `quick` with a new output directory. `--risk-k` defaults to 10. `--variant-memory-mib` defaults to 1536 MiB and limits additional resident tensor payload. `--peak-memory-mib`, if supplied, is a separate post-run eligibility condition on process peak RSS.
+Replay calls the same native selector used for inference. Every decision considers the full registry, candidate availability, calibration coverage, feature range, and the estimated joint error with its empirical safety margin. It scores eligible candidates using `(1 - estimated_joint_error)^k / estimated_microseconds`. Estimated cost includes kernel, dispatch, activation preparation, and measured feature-extraction and inspection costs. Sequential replay retains the previous precision and estimates switching penalties using the dispatch history update used by runtime. Replay uses paired per-candidate dispatch durations as inputs to that estimate. Actual transition costs can differ on the adaptive trajectory. Compatible gate and up preparations share work.
+
+Replay feasibility requires every selected projection to meet the configured measured local budget, which defaults to 10% relative L2. A mean-error accuracy proxy is reported through the mean error and plays no role in feasibility. The workflow ranks feasible replay policies by estimated projection time, then measures the leading finalists on clean calibration-validation requests. It chooses the fastest native-validated finalist whose actual trajectory meets the local limit and configured memory and quality constraints. If the initial finalists fail, it continues through the replay-feasible list. If no policy qualifies, `k-search.json` records infeasibility and benchmarking cannot start. Runtime loads the global k, feature, and budget from the keyed, frozen policy.
+
+The error margin reflects the largest fitting-set underprediction per cell. Coverage on new inputs is measured empirically. The projection reference uses original checkpoint weights widened to FP32 with the matching unquantized activation. Paired probes forward the common clean W4/AFP32 trajectory and compare candidate outputs on identical inputs. Separate adaptive and static audits forward their own selected outputs and compare their local projections on those trajectories. The 10% limit describes a local numerical measurement. Full-model quality is assessed separately.
+
+## CPU allocation and workloads
+
+The selection stage samples per-CPU activity across several intervals and records `lscpu -e`, allowed affinity, cpuset information, SMT siblings, NUMA topology, steal, pressure, and available memory. It prefers quiet physical cores on one NUMA node. Use `--cpu-list` to specify a permitted list with exactly `--threads` CPU IDs. Timing, calibration, and evaluation all inherit the selected mask. Before a native run the same cores must again pass the preflight. Affinity limits where these processes can run and the VM may still schedule other users on those CPUs.
+
+The default preflight uses four 0.5-second intervals, at most 20% busy time per selected CPU or SMT sibling, and at most 5% steal. During execution the monitor estimates external CPU usage by subtracting the native process's CPU ticks, including intentional contention threads, from selected-core activity. It records worker masks and scheduler wait. The default contamination rule requires three consecutive over-threshold intervals at a 10% external busy limit, or any observed worker affinity violation. Memory, steal, and busy unselected siblings can also invalidate a run. Rejection and up to two retries are recorded. All observation thresholds and waiting limits are CLI flags. CPU activity and thread accounting have interval and kernel tick granularity.
+
+The full profile runs idle, controlled contention, and four equal-token phases of idle, contention, idle, and contention. Controlled workers run only on selected CPUs. Short prompts are repeated as needed to provide identical teacher-forced continuations across modes. The trace records phase start times, the observed hardware state, changes in precision, and latency. Set `--transition-tokens` and `--quality-tokens` high enough for the fastest mode to meet `--min-phase-seconds`. The default minimum is 0.75 seconds and the native hardware monitor samples approximately every 250 ms. Phase response estimates depend on the scheduler counters exposed by the VM. The harness records missing detections.
+
+## Baselines and quality
+
+Stock llama.cpp and the 21 static precisions share workload, context, warm-up, thread count, affinity, and deployment assets with adaptive execution. Local errors are unavailable for stock. Static baselines are ranked on calibration-validation prompts before held-out runs. The held-out report also shows the strongest observed eligible static mode as a descriptive comparison. Each transition comparison keeps one static precision throughout the complete workload.
+
+WikiText-2 raw test is independent of the prompt suite. Each selected non-overlapping token window has a configurable unscored prefix, single-token teacher-forced decoding, and one scored next-token target per decode position. The native runner checks projection coverage at each step and the workflow compares token-window fingerprints across modes and hardware conditions. The report includes NLL and perplexity for BF16, stock, all 21 static modes, and the frozen adaptive policy. With the full defaults, 32 windows each contribute 128 scored tokens per mode and condition. BF16 execution failures are recorded as unavailable. The BF16 full-model reference and the FP32 local projection reference have different roles.
+
 
 ## Memory for all 56 matrices
 
@@ -88,23 +104,22 @@ The matrix implements 16 primary and 5 additional configurations. The native tes
 bash ./nm llm-multi force --precision w4-a6 --threads 8 --results results/llm-multi/forced-a6
 ```
 
-Alternative variants are prepared from the original Safetensors projection weights, retaining their checkpoint values in the F32 reference and applying the pinned GGML reference quantizers to derive W8, W6, W3 and W2. W4 uses the existing deployment tensor. WFP32 widens BF16 checkpoint values and carries the precision of those original values. Variant files contain only the selected gate and up matrices. They are cached under `.deps/llm-assets` with model revision, tensor shape and deployment provenance. Runtime dispatch reuses the loaded buffers across tokens. Shape, type, stride, block alignment and finite quantization metadata are verified before use.
+Alternative variants are prepared from the original Safetensors projection weights, retaining their checkpoint values in the F32 reference and applying the pinned GGML reference quantizers to derive W8, W6, W3 and W2. W4 uses the existing deployment tensor. WFP32 widens BF16 checkpoint values and carries the precision of those original values. Variant files contain only the selected gate and up matrices. They are cached under `.deps/llm-assets` with model revision, tensor shape and deployment provenance. Runtime dispatch reuses the loaded buffers across tokens. Shape, type, stride, block alignment and finite quantization metadata are verified before use. Full runs retain every supported variant. Calibration reports which weights have any cell that can meet the budget across its fitted range, for future pruning research.
 
 ABF16 rounds activations to BF16, then widens them for the existing MLIR FP32 dot. A4 uses signed lanes in `[-8, 7]` and A6 in `[-32, 31]`, with a block scale and Q8_K sums where the GGML kernel requires them. These activations occupy INT8 lanes. Their preparation time includes scaling and lane and metadata construction. WFP32/A8 and WFP32/A4 additionally expand the quantized activations to FP32 for the MLIR dot. The integer paths use the existing GGML AVX2 mechanisms and report their actual layout.
 
-## Calibration and reports
+## Experiment artifacts
 
-Each projection probe forwards the clean W4/AFP32 output to keep the decoder trajectory identical across candidates. A separate graph node computes weight-only, activation-only and joint relative L2 errors against the original F32 path on the identical input. The denominator is floored at `1e-12`. Activation-only evaluation uses the exact layout selected for the candidate, including Q8_0 for W8. Clean, spike and mixed calibration observations fit distinct predictors indexed by layer, projection, precision and scheduler condition. The upper joint-error estimate adds the largest fitted underprediction seen during calibration. It is an empirical estimate with bounded feature coverage.
-
-The runtime shares peak-to-RMS and compatible activation preparation between the two projections. It scores each projection's eligible candidates independently using `(1 - predicted_error)^k / predicted_microseconds`. The estimate includes the timed kernel, activation preparation, dispatch, inspection, and switching costs. WFP32/AFP32 is the fallback when the scheduler reading is unavailable, memory pressure is high, or no candidate qualifies. The original guard and binary scored inspectors retain their W4/AFP32 fallback.
-
-| Output | Purpose |
+| File | Contents |
 |---|---|
-| `summary.md` | Human-readable comparison against the fastest eligible static configuration in each condition, with observed adaptive selections and transitions |
-| `summary.csv` and `summary.json` | Per-mode throughput, decode and projection latency, prefill, time to first token, controller overhead, numerical errors, RSS, and held-out prompt perplexity |
-| `adaptation.json` | Selection counts and percentages by precision, weight, activation, layer, projection, and sensed hardware, plus transition counts, candidate availability, rejections, fallback reasons, and adaptive trajectory audits |
-| `multi-policy.json` and `multi-policy.txt` | Policy grid coverage, missing calibration, policies above the quality budget across their feature range, and the native policy |
-| `weight-memory.json` and `variants.json` | Tensor payloads, measured sidecar file storage, staging estimates, and preparation identity |
-| `manifest.json`, `lscpu.txt`, and raw `.tsv` traces | Workload and hardware identity and per-decision observations |
+| `manifest.json`, `splits.json`, `cpu-selection.json` | Model, code, run configuration, frozen CPU allocation, prompt groups, topology and preflight samples |
+| `k-search.json`, `multi-policy.json`, `multi-policy.txt` | All grid results for both predictors, native validation results, the selected policy and its identity |
+| `prediction-validation.json`, `prediction-summary.json` | Calibration-validation diagnostics by cell, stress condition and precision |
+| `static-validation.json`, `summary.csv`, `summary.json`, `summary.md` | Preselected static baselines and final held-out comparisons |
+| `quality.json`, `numerical.json`, `held-out-stress.json` | WikiText-2 scores, paired and actual trajectory numerical errors, and full-profile stress probes |
+| `memory.json`, `weight-memory.json`, `variants.json` | Native peak RSS, variant payload and file sizes, model sizes and preparation estimates. New offline export and pack runs also record peak RSS when GNU time is installed. Cached preparations made without those readings are reported as unavailable. |
+| `adaptation.json`, `dynamic-selections.json`, `dynamic-phases.json` | Selection distributions, rejections, fallbacks, switches, phase response and two-step reversals |
+| `timing-breakdown.json`, `cpu-activity.json`, per-run TSV and CPU logs | Latency and overhead components, raw observations, worker affinity, scheduler wait and rejected attempts |
+| `plots/` | Calibration objective and Pareto frontier, performance trade-offs, layer heatmaps, phase selection, overhead and CPU activity |
 
-Static and multi-precision adaptive eligibility use the same paired held-out trajectory. Legacy adaptive errors use a replay on the paired inputs. The adaptive trajectory audit separately measures observed error-budget violations when the model forwards its own adaptive outputs. Both audits run outside throughput measurement because reference calculations add work. Inspect `adaptation.json` for zero transitions, limited eligibility, or concentrated fallback reasons. A run can complete with one selected precision. Teacher-forced time to first token is time to the first available logits. Held-out prompt perplexity is a separate model-quality metric, measured over the supplied prompt continuations.
+Controller overhead adds shared activation preparation, feature extraction, the remaining inspection work, and dispatch before the earliest projection kernel starts. Lookup and scoring shares a timer with inspection bookkeeping. The background monitor reports its CPU time separately. Transition dispatch is measured separately on switched projections and the scoring penalty is reported as a modeled cost. The report tests the 5% target against measured inspector time and records session variability and a paired prompt-bootstrap throughput interval.

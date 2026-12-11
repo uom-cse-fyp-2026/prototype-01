@@ -220,7 +220,8 @@ double negative_log_likelihood(const float * logits, int size, llama_token expec
 }
 
 void execute(const Request & request, std::vector<llama_token> tokens, llama_context * ctx,
-             const llama_vocab * vocab, const std::vector<int> & cpus, int layers) {
+             const llama_vocab * vocab, const std::vector<int> & cpus, int layers,
+             bool detailed, bool quiet_ops, bool four_phases) {
     auto prefix = request.prefix > 0 ? std::min<int>(request.prefix, tokens.size()) : int(tokens.size());
     const bool teacher = request.task == "trace" || request.task == "score";
     if (request.task == "trace") prefix = std::min({128, prefix, int(tokens.size()) - request.count - 1});
@@ -251,13 +252,36 @@ void execute(const Request & request, std::vector<llama_token> tokens, llama_con
     std::string generated;
     std::vector<double> decode;
     double nll = 0;
+    double trace_us = 0;
     int scored = 0;
     const int vocab_size = llama_vocab_n_tokens(vocab);
     double ttft_us = prefill_us;
+    uint64_t token_hash = 14695981039346656037ULL;
+    if (teacher) {
+        for (int i = 0; i <= prefix + request.count; ++i) {
+            token_hash ^= static_cast<uint32_t>(tokens[i]);
+            token_hash *= 1099511628211ULL;
+        }
+    }
     for (int at = 0; at < request.count; ++at) {
-        if (request.condition == "transition") {
-            if (at == request.count / 4) load.start();
-            if (at == request.count * 3 / 4) load.stop();
+        int phase = 0;
+        bool contended = request.condition == "contended";
+        if (request.condition == "transition" && four_phases) {
+            if (request.count < 4) throw std::runtime_error("Transition requires four decode phases");
+            phase = 4 * at / request.count;
+            const int last = at ? 4 * (at - 1) / request.count : 0;
+            contended = phase % 2 != 0;
+            if (phase != last) {
+                if (contended) load.start();
+                else load.stop();
+            }
+        } else if (request.condition == "transition") {
+            const int begin = request.count / 4;
+            const int end = request.count * 3 / 4;
+            if (at == begin) load.start();
+            if (at == end) load.stop();
+            phase = at < begin ? 0 : at < end ? 1 : 2;
+            contended = phase == 1;
         }
         const auto start_step = Clock::now();
         llama_token token;
@@ -284,8 +308,14 @@ void execute(const Request & request, std::vector<llama_token> tokens, llama_con
             nll += negative_log_likelihood(llama_get_logits_ith(ctx, -1), vocab_size, tokens[prefix + at + 1]);
             ++scored;
         }
-        if (request.task != "generate") nm_llm::report();
+        const auto trace_start = Clock::now();
+        if (detailed)
+            std::printf("step\t%d\t%d\t%d\t%.9f\t%.9g\n", at, phase, contended,
+                        std::chrono::duration<double>(start_step.time_since_epoch()).count(), decode.back());
+        if (!quiet_ops && request.task != "generate") nm_llm::report();
+        trace_us += us(trace_start);
     }
+    const double end_to_end_us = std::max(0.0, us(prefill_start) - trace_us);
     load.check();
     load.stop();
     const auto total = std::accumulate(decode.begin(), decode.end(), 0.0);
@@ -295,6 +325,8 @@ void execute(const Request & request, std::vector<llama_token> tokens, llama_con
     };
     rusage resources{};
     if (getrusage(RUSAGE_SELF, &resources)) throw std::runtime_error("Cannot read process peak memory");
+    if (detailed)
+        std::printf("case-detail\t%.9g\t%llu\n", end_to_end_us, static_cast<unsigned long long>(token_hash));
     std::printf("result\t%s\t%.9g\t%.9g\t%zu\t%.9g\t%.9g\t%.9g\t%ld\t%.9g\t%d\t%.12g\t%s\n",
                 request.id.c_str(), prefill_us, ttft_us, decode.size(), total, percentile(.5), percentile(.95),
                 resources.ru_maxrss * 1024L, nm_llm::monitor_us(), scored, nll, hex(generated).c_str());
@@ -302,7 +334,7 @@ void execute(const Request & request, std::vector<llama_token> tokens, llama_con
 }
 
 void process(const std::string & path, llama_context * ctx, const llama_vocab * vocab,
-             const std::vector<int> & cpus, int layers) {
+             const std::vector<int> & cpus, int layers, bool detailed, bool quiet_ops, bool four_phases) {
     std::ifstream requests(path);
     if (!requests) throw std::runtime_error("Cannot open request file");
     for (std::string line; std::getline(requests, line);) {
@@ -310,19 +342,22 @@ void process(const std::string & path, llama_context * ctx, const llama_vocab * 
         if (fields.size() != 6) throw std::runtime_error("Invalid request row");
         Request request{fields[0], fields[1], fields[2], std::stoi(fields[3]), std::stoi(fields[4]), unhex(fields[5])};
         auto tokens = tokenize(vocab, request.text);
-        if (request.task == "corpus") {
+        if (request.task == "corpus" || request.task.compare(0, 7, "corpus-") == 0) {
+            const int windows = request.task == "corpus" ? 64 : std::stoi(request.task.substr(7));
+            if (request.prefix < 2 || request.count < 1 || windows < 1)
+                throw std::runtime_error("Invalid corpus window specification");
             const auto stride = request.prefix + request.count + 1;
-            const int count = std::min<int>(64, tokens.size() / stride);
-            if (count != 64) throw std::runtime_error("Corpus must contain 64 disjoint evaluation windows");
+            if (tokens.size() / stride < static_cast<std::size_t>(windows))
+                throw std::runtime_error("Corpus has insufficient disjoint evaluation windows");
             request.task = "score";
             const auto corpus_id = request.id;
-            for (int win = 0; win < count; ++win) {
+            for (int win = 0; win < windows; ++win) {
                 request.id = corpus_id + "-" + std::to_string(win);
                 const auto first = tokens.begin() + win * stride;
-                execute(request, {first, first + stride}, ctx, vocab, cpus, layers);
+                execute(request, {first, first + stride}, ctx, vocab, cpus, layers, detailed, quiet_ops, four_phases);
             }
         } else {
-            execute(request, std::move(tokens), ctx, vocab, cpus, layers);
+            execute(request, std::move(tokens), ctx, vocab, cpus, layers, detailed, quiet_ops, four_phases);
         }
     }
 }
@@ -352,6 +387,17 @@ int main(int argc, char ** argv) {
         }
         std::vector<int> layers;
         for (const auto & value : split(options.at("--layers"), ',')) layers.push_back(std::stoi(value));
+        if (options.count("--multi-replay")) {
+            std::vector<int> candidates;
+            for (const auto & value : split(options.at("--candidates"), ',')) candidates.push_back(std::stoi(value));
+            nm_llm::multi::Options settings{};
+            settings.policy = options.at("--multi-policy");
+            settings.policy_key = options.at("--multi-policy-key");
+            settings.error_budget = std::stod(options.at("--combined-error-budget"));
+            nm_llm::multi::replay(settings, layers, options.at("--multi-replay"), candidates,
+                                  options["--replay-decisions"] == "1");
+            return 0;
+        }
         if (options.count("--pack-variants")) {
             nm_llm::configure(Mode::stock, {}, 1, {});
             nm_llm::multi::pack_variants(options.at("--pack-variants"), options.at("--variant-dir"),
@@ -384,6 +430,7 @@ int main(int argc, char ** argv) {
             namespace multi = nm_llm::multi;
             const auto kind = mode == Mode::multi_scored ? multi::Mode::scored :
                 (mode == Mode::multi_probe ? multi::Mode::probe : multi::Mode::forced);
+            if (options.count("--risk-k")) throw std::runtime_error("k must be loaded from the calibrated policy");
             std::size_t budget = std::numeric_limits<std::size_t>::max();
             if (options.count("--variant-memory-mib")) {
                 const auto cap = std::stoll(options.at("--variant-memory-mib"));
@@ -396,7 +443,6 @@ int main(int argc, char ** argv) {
                 options["--multi-policy"], options["--multi-policy-key"], options.at("--stress"),
                 std::stoi(options.at("--width")), std::stoi(options.at("--ffn-width")), budget,
                 options.count("--combined-error-budget") ? std::stod(options.at("--combined-error-budget")) : .10,
-                options.count("--risk-k") ? std::stoi(options.at("--risk-k")) : 10,
                 options["--observe-error"] == "1", options["--paired-audit"] == "1", all_layers}, layers);
         }
         llama_backend_init();
@@ -425,7 +471,9 @@ int main(int argc, char ** argv) {
         std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
             llama_init_from_model(model.get(), context_settings), llama_free);
         if (!ctx) throw std::runtime_error("Could not allocate the selected model context");
-        process(options.at("--requests"), ctx.get(), llama_model_get_vocab(model.get()), cpus, layers.size());
+        process(options.at("--requests"), ctx.get(), llama_model_get_vocab(model.get()), cpus, layers.size(),
+                options["--detailed-trace"] == "1", options["--quiet-projections"] == "1",
+                options["--transition-phases"] == "4");
         return 0;
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
