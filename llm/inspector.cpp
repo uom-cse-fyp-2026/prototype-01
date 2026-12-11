@@ -370,6 +370,12 @@ void run_inspector(Layer & state, int hardware, PrepareStats & result, const Ext
 
 void prepare_activation(ggml_tensor * dst, int worker, int workers, void * userdata) {
     auto & state = *static_cast<Layer *>(userdata);
+    // ggml calls this function on every thread (worker = 0..workers-1). A single-worker inspector must
+    // measure the whole input once: worker 0 does all the work and the other threads return at once.
+    if (mode != Mode::parallel_probe) {
+        if (worker != 0) return;
+        workers = 1;
+    }
     const auto start = Clock::now();
     const auto * input = static_cast<const float *>(dst->src[0]->data);
     auto pack = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
