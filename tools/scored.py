@@ -22,7 +22,7 @@ from llm_experiment import corpus, paired_interval, prompts, read_traces, reques
 KS = (1, 5, 10, 12, 14, 16, 18, 20, 25, 30, 40, 80, 160)
 
 
-def run_native(args, mode, requests, stress="clean", old=None, scored=None, keep=None):
+def run_native(args, mode, requests, stress="clean", old=None, scored=None, keep=None, env=None):
     config = MODELS[args.model]
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -41,7 +41,9 @@ def run_native(args, mode, requests, stress="clean", old=None, scored=None, keep
             command += ["--scored-policy", scored]
         log(f"native {mode} stress={stress} ({len(requests)} requests)")
         with out.open("w") as stream:
-            result = subprocess.run(list(map(str, command)), stdout=stream, stderr=subprocess.PIPE, text=True)
+            result = subprocess.run(list(map(str, command)), stdout=stream, stderr=subprocess.PIPE, text=True,
+                                    env={**os.environ, **(env or {})})
+        run_native.stderr = result.stderr
         if result.returncode:
             raise RuntimeError("Native run failed:\n" + result.stderr[-800:])
         if keep:

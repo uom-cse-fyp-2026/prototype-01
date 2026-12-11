@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <immintrin.h>
 #include <memory>
 #include <stdexcept>
@@ -60,6 +61,14 @@ struct Layer {
     LayerPolicy policy[2]{};
     ScoredPolicy scoring[2]{};
     bool has_scoring[2]{};
+    struct EligibilityEntry {
+        bool valid = false;
+        int hardware = 0;
+        bool forced = false;
+        bool first = false;
+        bool second = false;
+        bool value = false;
+    } eligibility_cache;
     bool selected[2]{};
     bool invoked[2]{};
     bool prepared = false;
@@ -216,6 +225,149 @@ double relative_residual(const PrepareStats & stats) {
     return std::sqrt(stats.residual) / std::max(std::sqrt(stats.sum), 1e-12);
 }
 
+enum class Inspector { unified, eager, selective, optimized, cached };
+Inspector inspector_kind = Inspector::unified;
+bool force_ineligible = false;
+std::atomic<uint64_t> inspector_calls{0}, descriptor_skips{0}, cache_hits{0}, cache_misses{0};
+
+const char * inspector_name() {
+    switch (inspector_kind) {
+        case Inspector::unified: return "unified";
+        case Inspector::eager: return "eager";
+        case Inspector::selective: return "selective";
+        case Inspector::optimized: return "optimized";
+        case Inspector::cached: return "cached";
+    }
+    return "invalid";
+}
+
+// Stage 1, eligibility: can the 8-bit path be used here at all?
+bool is_eligible(const Layer & state, int p, int hardware) {
+    return !force_ineligible && (hardware == 0 || hardware == 1) && state.has_scoring[p];
+}
+
+// Stage 3, risk: predicted error of 8-bit from the input rounding loss.
+double predict_error(const Layer & state, int p, const PrepareStats & result) {
+    const auto & item = state.scoring[p];
+    return std::min(std::max(item.slope * relative_residual(result) + item.intercept, 0.0), 1.0);
+}
+
+// Stage 4, cost: does 8-bit win on the score speed * (1 - error)^k?
+bool eight_bit_wins(const Layer & state, int p, int hardware, double error) {
+    const auto & item = state.scoring[p];
+    const bool busy = hardware == 1;
+    return nm_p01_score(busy ? item.fast_contended : item.fast_normal,
+                        busy ? item.slow_contended : item.slow_normal, error, item.k) != 0;
+}
+
+// One eligibility answer is remembered per layer (as in the cached design of prototype-00).
+bool cached_eligible(Layer & state, int hardware) {
+    auto & entry = state.eligibility_cache;
+    const bool first = state.has_scoring[0], second = state.has_scoring[1];
+    if (entry.valid && entry.hardware == hardware && entry.forced == force_ineligible &&
+        entry.first == first && entry.second == second) {
+        ++cache_hits;
+        return entry.value;
+    }
+    ++cache_misses;
+    entry.valid = true;
+    entry.hardware = hardware;
+    entry.forced = force_ineligible;
+    entry.first = first;
+    entry.second = second;
+    entry.value = is_eligible(state, 0, hardware) || is_eligible(state, 1, hardware);
+    return entry.value;
+}
+
+// Hierarchical designs: a root calls child stages (through the base class) in order.
+struct Context {
+    Layer & state;
+    int hardware;
+    PrepareStats & result;
+    std::function<void()> extract;
+    bool eligible[2] = {false, false};
+    double error[2] = {0.0, 0.0};
+    bool wins[2] = {false, false};
+};
+struct Stage {
+    virtual ~Stage() = default;
+    virtual void run(Context & context) const = 0;
+};
+struct EligibilityStage final : Stage {
+    void run(Context & c) const override {
+        for (int p = 0; p < 2; ++p) c.eligible[p] = is_eligible(c.state, p, c.hardware);
+    }
+};
+struct DescriptorStage final : Stage {
+    void run(Context & c) const override { c.extract(); }
+};
+struct RiskStage final : Stage {
+    void run(Context & c) const override {
+        for (int p = 0; p < 2; ++p) c.error[p] = predict_error(c.state, p, c.result);
+    }
+};
+struct CostStage final : Stage {
+    void run(Context & c) const override {
+        for (int p = 0; p < 2; ++p) c.wins[p] = eight_bit_wins(c.state, p, c.hardware, c.error[p]);
+    }
+};
+
+void run_hierarchical(Context & c, bool selective, bool cached) {
+    static const EligibilityStage eligibility{};
+    static const DescriptorStage descriptor{};
+    static const RiskStage risk{};
+    static const CostStage cost{};
+    const Stage * const first = &eligibility;
+    const Stage * const rest[3] = {&descriptor, &risk, &cost};
+    if (selective) {
+        if (cached) {
+            const bool ok = cached_eligible(c.state, c.hardware);
+            for (int p = 0; p < 2; ++p) c.eligible[p] = ok && c.state.has_scoring[p];
+        } else {
+            first->run(c);
+        }
+        if (!c.eligible[0] && !c.eligible[1]) {   // early rejection: no descriptor, no risk, no cost
+            ++descriptor_skips;
+            return;
+        }
+        for (const Stage * stage : rest) stage->run(c);
+        return;
+    }
+    first->run(c);                                // eager: every stage, every time
+    for (const Stage * stage : rest) stage->run(c);
+}
+
+template <typename Extract>
+void run_inspector(Layer & state, int hardware, PrepareStats & result, const Extract & extract,
+                   bool chosen[2]) {
+    ++inspector_calls;
+    if (inspector_kind == Inspector::unified) {   // one block, every stage runs every time
+        extract();
+        for (int p = 0; p < 2; ++p) {
+            const bool eligible = is_eligible(state, p, hardware);
+            const double error = predict_error(state, p, result);
+            const bool wins = eight_bit_wins(state, p, hardware, error);
+            chosen[p] = eligible && wins;
+        }
+        return;
+    }
+    if (inspector_kind == Inspector::optimized) { // one block, stops early
+        const bool eligible[2] = {is_eligible(state, 0, hardware), is_eligible(state, 1, hardware)};
+        if (!eligible[0] && !eligible[1]) {
+            ++descriptor_skips;
+            return;
+        }
+        extract();
+        for (int p = 0; p < 2; ++p) {
+            chosen[p] = eligible[p] && eight_bit_wins(state, p, hardware, predict_error(state, p, result));
+        }
+        return;
+    }
+    Context context{state, hardware, result, std::function<void()>(extract)};
+    run_hierarchical(context, inspector_kind != Inspector::eager, inspector_kind == Inspector::cached);
+    for (int p = 0; p < 2; ++p) chosen[p] = context.eligible[p] && context.wins[p];
+}
+
 void prepare_activation(ggml_tensor * dst, int worker, int workers, void * userdata) {
     auto & state = *static_cast<Layer *>(userdata);
     const auto start = Clock::now();
@@ -232,6 +384,8 @@ void prepare_activation(ggml_tensor * dst, int worker, int workers, void * userd
     PrepareStats result;
     std::array<float, QK_K> stressed{};
     // Stress modifies only shadow activations; probe mode forwards the clean computation.
+    bool chosen[2] = {false, false};
+    const auto extract = [&]() {
     for (int offset = worker * QK_K; offset < state.width; offset += workers * QK_K) {
         const float * values = input + offset;
         if (stress_case != "clean") {
@@ -259,6 +413,12 @@ void prepare_activation(ggml_tensor * dst, int worker, int workers, void * userd
         result.residual += part.residual;
         result.peak = std::max(result.peak, part.peak);
     }
+    };
+    if (mode == Mode::scored) {
+        run_inspector(state, hardware, result, extract, chosen);
+    } else {
+        extract();
+    }
     result.us = elapsed(start);
     state.prepare[worker] = result;
     if (worker != 0) return;
@@ -269,14 +429,7 @@ void prepare_activation(ggml_tensor * dst, int worker, int workers, void * userd
     for (int p = 0; p < 2; ++p) {
         const auto & policy = state.policy[p];
         if (mode == Mode::scored) {
-            const auto & item = state.scoring[p];
-            const double raw = item.slope * relative_residual(result) + item.intercept;
-            const double error = std::min(std::max(raw, 0.0), 1.0);
-            const bool busy = hardware == 1;
-            state.selected[p] = (hardware == 0 || hardware == 1) && state.has_scoring[p] &&
-                nm_p01_score(busy ? item.fast_contended : item.fast_normal,
-                             busy ? item.slow_contended : item.slow_normal,
-                             error, item.k) != 0;
+            state.selected[p] = chosen[p];
             continue;
         }
         state.selected[p] = mode == Mode::a8 ||
@@ -355,6 +508,16 @@ void configure(Mode selected, const std::vector<int> & enabled, int threads,
     }
     mode = selected;
     stress_case = stress;
+    if (const char * kind = std::getenv("NM_INSPECTOR")) {
+        const std::string text(kind);
+        if (text == "unified") inspector_kind = Inspector::unified;
+        else if (text == "eager") inspector_kind = Inspector::eager;
+        else if (text == "selective") inspector_kind = Inspector::selective;
+        else if (text == "optimized") inspector_kind = Inspector::optimized;
+        else if (text == "cached") inspector_kind = Inspector::cached;
+        else throw std::runtime_error("NM_INSPECTOR must be unified, eager, selective, optimized or cached");
+    }
+    force_ineligible = std::getenv("NM_FORCE_INELIGIBLE") != nullptr;
     for (const auto id : enabled) {
         if (id < 0 || id >= max_layers) throw std::runtime_error("invalid projection layer");
         layers[id] = std::make_unique<Layer>();
@@ -450,6 +613,13 @@ double monitor_us() {
 void stop_monitor() {
     stop.store(true);
     if (monitor.joinable()) monitor.join();
+    if (mode == Mode::scored) {
+        std::fprintf(stderr, "inspector_stats\t%s\t%llu\t%llu\t%llu\t%llu\n", inspector_name(),
+                     static_cast<unsigned long long>(inspector_calls.load()),
+                     static_cast<unsigned long long>(descriptor_skips.load()),
+                     static_cast<unsigned long long>(cache_hits.load()),
+                     static_cast<unsigned long long>(cache_misses.load()));
+    }
 }
 
 void verify_kernels() {
