@@ -31,11 +31,11 @@ reference *args:
 # Run job-control and model-selection regression tests.
 test:
     @/usr/bin/python3 tests/test_jobs.py
-    @/usr/bin/python3 tests/test_llm_workflow.py
+    @source ./env.sh && "$NM_PYTHON" tests/test_llm_workflow.py
 
 # Check native kernels and both decoder graphs using tiny generated fixtures.
 test-llm directory="build/llm":
-    @/usr/bin/python3 tests/test_llm_native.py "$1"
+    @source ./env.sh && "$NM_PYTHON" tests/test_llm_native.py "$1"
 
 status:
     @/usr/bin/python3 tools/jobs.py status
