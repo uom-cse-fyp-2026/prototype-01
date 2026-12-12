@@ -1,0 +1,24 @@
+PERPLEXITY (lower is better; 2,048 tokens, no confidence interval)
+  original BF16              22.5750
+  llama.cpp 4-bit (stock)    24.6500
+  32-bit inputs              24.6151
+  always 8-bit               24.5975
+  old rules (optimized)      24.5908
+  new score (optimized)      24.6339
+
+SPEED (idle CPU, 12 prompts x 64 tokens x 3 sessions)
+                              tokens/s  8-bit use
+  original BF16                   8.00        n/a
+  llama.cpp 4-bit (stock)        28.31        n/a
+  32-bit inputs                  19.13       0.0%
+  always 8-bit                   22.97     100.0%
+  old rules (optimized)          21.57      76.5%
+  new score (optimized)          20.55      48.2%
+
+SPEED RATIO (above 1 = first is faster; 95% CI)
+  new score (optimized) / old rules (optimized): 0.953  (0.946 to 0.960)
+  new score (optimized) / original BF16: 2.567  (2.518 to 2.615)
+  old rules (optimized) / original BF16: 2.694  (2.650 to 2.740)
+  new score (optimized) / 32-bit inputs: 1.074  (1.061 to 1.091)
+  old rules (optimized) / 32-bit inputs: 1.127  (1.114 to 1.144)
+  new score (optimized) / always 8-bit: 0.895  (0.886 to 0.906)
