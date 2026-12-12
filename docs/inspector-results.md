@@ -25,3 +25,9 @@ tokens/s 19.16-19.30 (all within 0.7%); same choices as unified 97.6-97.9% (hard
 Cache: 98.9% hits, no saving. Optimized is the best choice.
 Whole model, k=12 (accuracy line 0.99): perplexity a8 24.60, old 24.58, scored 24.61.
 Speed: a8 23.10, old 21.70, scored 20.67 tokens/s; scored/old = 0.953 (CI 0.944-0.963).
+
+## Full model, Qwen3-0.6B, 28 layers adaptive (56 places), after the worker fix
+mode, perplexity, tokens/s, 8-bit use:
+fp32 24.615, 19.23, 0%; a8 24.598, 23.08, 100%; old rules 24.580, 21.79, 77%; scored k=12 24.616, 20.49, 49%
+scored/fp32 = 1.065 (CI 1.046-1.088); scored/a8 = 0.888; scored/old = 0.940 (CI 0.929-0.951)
+Perplexity differences (<0.04 on 2,048 tokens) are not meaningful.
