@@ -228,6 +228,7 @@ double relative_residual(const PrepareStats & stats) {
 enum class Inspector { unified, eager, selective, optimized, cached };
 Inspector inspector_kind = Inspector::unified;
 bool force_ineligible = false;
+bool decision_rules = false;
 std::atomic<uint64_t> inspector_calls{0}, descriptor_skips{0}, cache_hits{0}, cache_misses{0};
 
 const char * inspector_name() {
@@ -244,6 +245,13 @@ const char * inspector_name() {
 // Stage 1, eligibility: can the 8-bit path be used here at all?
 bool is_eligible(const Layer & state, int p, int hardware) {
     return !force_ineligible && (hardware == 0 || hardware == 1) && state.has_scoring[p];
+}
+
+// Old rule-based eligibility (prototype 01): policy enabled, machine state known, 8-bit measured cheaper.
+bool rules_eligible(const Layer & state, int p, int hardware) {
+    const auto & policy = state.policy[p];
+    const double ratio = hardware == 0 ? policy.normal_ratio : policy.contended_ratio;
+    return !force_ineligible && policy.enabled && (hardware == 0 || hardware == 1) && ratio > 0.0 && ratio <= .95;
 }
 
 // Stage 3, risk: predicted error of 8-bit from the input rounding loss.
@@ -352,14 +360,22 @@ void run_inspector(Layer & state, int hardware, PrepareStats & result, const Ext
         return;
     }
     if (inspector_kind == Inspector::optimized) { // one block, stops early
-        const bool eligible[2] = {is_eligible(state, 0, hardware), is_eligible(state, 1, hardware)};
+        const bool eligible[2] = {
+            decision_rules ? rules_eligible(state, 0, hardware) : is_eligible(state, 0, hardware),
+            decision_rules ? rules_eligible(state, 1, hardware) : is_eligible(state, 1, hardware)};
         if (!eligible[0] && !eligible[1]) {
             ++descriptor_skips;
             return;
         }
         extract();
         for (int p = 0; p < 2; ++p) {
-            chosen[p] = eligible[p] && eight_bit_wins(state, p, hardware, predict_error(state, p, result));
+            if (decision_rules) {   // old rules: two hand-set limits
+                const auto & policy = state.policy[p];
+                chosen[p] = eligible[p] && nm_p01_guard(peak_to_rms(state, result), relative_residual(result),
+                                                        policy.peak_limit, policy.residual_limit) != 0;
+            } else {                // new score
+                chosen[p] = eligible[p] && eight_bit_wins(state, p, hardware, predict_error(state, p, result));
+            }
         }
         return;
     }
@@ -524,6 +540,13 @@ void configure(Mode selected, const std::vector<int> & enabled, int threads,
         else throw std::runtime_error("NM_INSPECTOR must be unified, eager, selective, optimized or cached");
     }
     force_ineligible = std::getenv("NM_FORCE_INELIGIBLE") != nullptr;
+    if (const char * decision = std::getenv("NM_DECISION")) {
+        const std::string text(decision);
+        if (text == "rules") decision_rules = true;
+        else if (text != "score") throw std::runtime_error("NM_DECISION must be rules or score");
+        if (decision_rules && inspector_kind != Inspector::optimized)
+            throw std::runtime_error("NM_DECISION=rules needs NM_INSPECTOR=optimized");
+    }
     for (const auto id : enabled) {
         if (id < 0 || id >= max_layers) throw std::runtime_error("invalid projection layer");
         layers[id] = std::make_unique<Layer>();

@@ -145,7 +145,7 @@ def quality(args, run):
     text = corpus(args)
     req = [request("wikitext", text, "corpus", prefix=256, tokens=32)]
     print("mode      perplexity")
-    for name in ("a8", "adaptive", "scored"):
+    for name in ("fp32", "a8", "adaptive", "scored"):
         cases, _ = run_native(args, name, req, old=args.old if name == "adaptive" else None,
                               scored=args.scored if name == "scored" else None)
         tokens = sum(c["scored"] for c in cases)
@@ -161,7 +161,7 @@ def timing(args, run):
     for category in sorted({row["category"] for row in evaluation}):
         samples.append(rng.choice([row for row in evaluation if row["category"] == category]))
     samples += rng.sample([row for row in evaluation if row not in samples], 12 - len(samples))
-    modes = ("a8", "adaptive", "scored")
+    modes = ("fp32", "a8", "adaptive", "scored")
     time_of = {m: {} for m in modes}
     steps, a8_use = defaultdict(int), defaultdict(list)
     for session in range(args.sessions):
@@ -179,7 +179,7 @@ def timing(args, run):
     print("mode      tokens/s   A8 use")
     for m in modes:
         print(f"{m:9} {steps[m] * 1e6 / sum(time_of[m].values()):8.3f}   {sum(a8_use[m]) / len(a8_use[m]):6.1%}")
-    for other in ("a8", "adaptive"):
+    for other in ("fp32", "a8", "adaptive"):
         ratio, (low, high) = paired_interval(time_of["scored"], time_of[other], args.seed)
         print(f"scored speed / {other} speed = {ratio:.3f}  (95% CI {low:.3f} to {high:.3f}; above 1 = scored faster)")
 

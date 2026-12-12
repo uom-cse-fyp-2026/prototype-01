@@ -14,7 +14,8 @@ TOOLS = {"llm-build": ("llm_assets.py", "build"),
          "llm-generate": ("llm_experiment.py", "generate"),
          "llm-reference": ("llm_reference.py",),
          "llm-scored": ("scored.py",),
-         "llm-inspectors": ("inspectors.py",)}
+         "llm-inspectors": ("inspectors.py",),
+         "llm-final": ("final.py",)}
 
 
 def doctor():
