@@ -16,3 +16,12 @@ selective, optimized and cached skipped the input measurement on all 387,072 cal
 Conclusion: structure matters little (about 0.03% of the time per word).
 Optimized (flat, early rejection) is best: equal to unified when eligible,
 63% cheaper when 8-bit is unavailable. Hierarchy adds cost, the cache is slowest.
+
+## After the worker fix (thread 0 measures the whole input), Qwen3-0.6B, 28 layers
+Time = inspector time per layer per word. 36 prompts x 16 words, 3 sessions.
+Normal: unified 5.80, eager 5.99, selective 6.04, optimized 5.84, cached 6.00 us
+tokens/s 19.16-19.30 (all within 0.7%); same choices as unified 97.6-97.9% (hardware state unknown early in runs)
+8-bit unavailable: unified 5.79, eager 5.95, selective 0.43, optimized 0.26, cached 0.64 us
+Cache: 98.9% hits, no saving. Optimized is the best choice.
+Whole model, k=12 (accuracy line 0.99): perplexity a8 24.60, old 24.58, scored 24.61.
+Speed: a8 23.10, old 21.70, scored 20.67 tokens/s; scored/old = 0.953 (CI 0.944-0.963).
