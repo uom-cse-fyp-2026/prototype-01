@@ -31,3 +31,9 @@ mode, perplexity, tokens/s, 8-bit use:
 fp32 24.615, 19.23, 0%; a8 24.598, 23.08, 100%; old rules 24.580, 21.79, 77%; scored k=12 24.616, 20.49, 49%
 scored/fp32 = 1.065 (CI 1.046-1.088); scored/a8 = 0.888; scored/old = 0.940 (CI 0.929-0.951)
 Perplexity differences (<0.04 on 2,048 tokens) are not meaningful.
+
+## Full model, Qwen3-0.6B, 28 layers adaptive (56 places), after the worker fix
+mode, perplexity, tokens/s, 8-bit use:
+fp32 24.615, 19.23, 0%; a8 24.598, 23.08, 100%; old rules 24.580, 21.79, 77%; scored k=12 24.616, 20.49, 49%
+scored/fp32 = 1.065 (CI 1.046-1.088); scored/a8 = 0.888; scored/old = 0.940 (CI 0.929-0.951)
+Perplexity differences (<0.04 on 2,048 tokens) are not meaningful.
