@@ -125,12 +125,16 @@ def physical_key(cpu, topology):
 def choose(information, samples, settings, threads, requested=None):
     topology = information["topology"]
     allowed = information["allowed"]
+    allow_busy = settings.get("allow_busy", False)
     if requested is not None and (len(requested) != threads or not set(requested) <= set(allowed)):
         raise ValueError("CPU list must match --threads and be within the online, allowed affinity mask")
-    if any(row["memory_mib"] is None or row["memory_mib"] < settings["min_memory_mib"] for row in samples):
+    if not allow_busy and any(row["memory_mib"] is None or row["memory_mib"] < settings["min_memory_mib"]
+                              for row in samples):
         return None
 
     def rank(cpu):
+        if allow_busy:
+            return 0, 0, cpu
         family = {cpu, *topology[cpu]["siblings"]}
         points = [row["activity"].get(sibling) for row in samples for sibling in family if sibling in topology]
         if not points or any(point is None or point["busy"] > settings["max_idle_busy"] or
@@ -150,10 +154,19 @@ def choose(information, samples, settings, threads, requested=None):
             by_node[topology[cpu]["node"]].append(rank_value)
     local = [group[:threads] for node, group in by_node.items() if node is not None and len(group) >= threads]
     candidates = min(local, key=lambda group: (max(group), sum(row[1] for row in group))) if local else list(distinct.values())[:threads]
-    return sorted(row[-1] for row in candidates) if len(candidates) == threads else None
+    selected = {row[-1] for row in candidates}
+    if allow_busy and len(selected) < threads:
+        remaining = [cpu for cpu in allowed if cpu not in selected]
+        selected.update(remaining[:threads - len(selected)])
+    return sorted(selected) if len(selected) == threads else None
 
 
 def wait_for_allocation(information, settings, threads, requested=None):
+    if settings.get("allow_busy", False):
+        cpus = choose(information, [], settings, threads, requested)
+        if cpus is None:
+            raise ValueError("The allowed affinity mask has fewer CPUs than --threads")
+        return cpus, []
     started = time.monotonic()
     history = []
     while True:
@@ -209,15 +222,31 @@ def interference(before, after, cpus, own_ticks, topology, settings):
             "own_ticks": own_ticks, "selected": selected, "unselected_siblings": nearby, "reasons": reasons}
 
 
+def rejection_reason(samples, missing_monitor, settings):
+    if any("worker_affinity" in row["reasons"] for row in samples):
+        return "worker_affinity"
+    if settings.get("allow_busy", False):
+        return None
+    if missing_monitor:
+        return "monitor_unavailable"
+    streak = 0
+    for row in samples:
+        streak = streak + 1 if row["reasons"] else 0
+        if streak >= settings["bad_intervals"]:
+            return "resource_interference"
+    return None
+
+
 def monitored_run(args, command, stdout, stderr, record):
     cpus, information, settings = args.cpus, args.cpu_information, args.cpu_settings
+    allow_busy = settings.get("allow_busy", False)
     attempts = json.loads(record.read_text(encoding="utf-8"))["attempts"] if record.is_file() else []
     for attempt in range(settings["retries"] + 1):
         try:
             _, preflight = wait_for_allocation(information, settings, args.threads, cpus)
         except RuntimeError:
             attempts.append({"attempt": len(attempts) + 1, "accepted": False, "reason": "preflight_timeout"})
-            atomic_json(record, {"cpus": cpus, "attempts": attempts})
+            atomic_json(record, {"cpus": cpus, "allow_busy": allow_busy, "attempts": attempts})
             raise
         stdout.seek(0)
         stdout.truncate()
@@ -254,18 +283,14 @@ def monitored_run(args, command, stdout, stderr, record):
                 before, prior = after, current
             wall = time.monotonic() - launch_time
             missing_monitor = not samples and wall >= 2 * settings["interval"]
-            rejected = missing_monitor or any("worker_affinity" in row["reasons"] for row in samples)
-            streak = 0
-            for row in samples:
-                streak = streak + 1 if row["reasons"] else 0
-                rejected |= streak >= settings["bad_intervals"]
-            attempts.append({"attempt": len(attempts) + 1, "accepted": not rejected and child.returncode == 0,
+            reason = rejection_reason(samples, missing_monitor, settings)
+            coverage = ("sampled" if samples else "unavailable" if missing_monitor else
+                        "not_sampled" if allow_busy else "preflight_only")
+            attempts.append({"attempt": len(attempts) + 1, "accepted": reason is None and child.returncode == 0,
                              "returncode": child.returncode, "preflight": preflight, "samples": samples,
-                             "wall_seconds": wall,
-                             "monitor_coverage": ("sampled" if samples else
-                                                  "unavailable" if missing_monitor else "preflight_only")})
-            atomic_json(record, {"cpus": cpus, "attempts": attempts})
-            if child.returncode or not rejected:
+                             "wall_seconds": wall, "rejection_reason": reason, "monitor_coverage": coverage})
+            atomic_json(record, {"cpus": cpus, "allow_busy": allow_busy, "attempts": attempts})
+            if child.returncode or reason is None:
                 return subprocess.CompletedProcess(command, child.returncode)
-        log(f"Rejected {record.stem} attempt {attempt + 1} for external interference")
+        log(f"Rejected {record.stem} attempt {attempt + 1} ({reason})")
     raise RuntimeError(f"{record.stem}: repeated contamination under the frozen CPU allocation")

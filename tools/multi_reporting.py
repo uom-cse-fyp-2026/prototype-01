@@ -161,12 +161,17 @@ def phase_summary(row):
 
 def analyze_experiment(directory):
     manifest = load(directory, "manifest.json")
+    allow_busy = manifest.get("cpu_settings", {}).get("allow_busy", False)
+    timing_mode = "best_effort" if allow_busy else "low_contention"
+    timing_note = ("Best-effort measurements can reflect other activity on the VM. The idle condition has no "
+                   "deliberate competing workload from the experiment.")
     search = load(directory, "k-search.json")
     prediction = predictor_summary(load(directory, "prediction-validation.json"))
     atomic_json(directory / "prediction-summary.json", prediction)
     if not (directory / "measurements.json").is_file():
         (directory / "calibration-summary.md").write_text(
-            f"# Calibration\n\nStatus is {search['status']}. {search['selection_reason']}\n", encoding="utf-8")
+            f"# Calibration\n\nStatus is {search['status']}. {search['selection_reason']}\n"
+            + (f"\n{timing_note}\n" if allow_busy else ""), encoding="utf-8")
         render_plots(directory, manifest, search, [], [], [])
         return
     experiment = load(directory, "measurements.json")
@@ -210,7 +215,7 @@ def analyze_experiment(directory):
     atomic_json(directory / "summary.json", summary)
     columns = ("condition", "mode", "decode_tokens_per_s", "median_decode_us", "p95_decode_us", "ppl",
                "ppl_relative_change", "max_paired_joint_error", "max_trajectory_joint_error", "violations",
-               "rss_mib", "variant_mib", "eligible", "inspector_pct")
+               "rss_mib", "variant_mib", "eligible", "inspector_pct", "cpu_timing_mode")
     flat = []
     for row in rows:
         paired, trajectory = row["paired"] or {}, row["trajectory"] or {}
@@ -220,30 +225,37 @@ def analyze_experiment(directory):
                      "max_trajectory_joint_error": trajectory.get("max_joint_error"),
                      "violations": trajectory.get("error_budget_violations"), "rss_mib": row["peak_rss_bytes"] / MIB,
                      "variant_mib": row["resident_variant_bytes"] / MIB, "eligible": row["eligible"],
-                     "inspector_pct": row.get("inspector_pct_of_decode")})
+                     "inspector_pct": row.get("inspector_pct_of_decode"), "cpu_timing_mode": timing_mode})
     with (directory / "summary.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, columns)
         writer.writeheader()
         writer.writerows(flat)
 
     cpu_records = sorted(directory.glob("*/*-cpu.json"))
-    clean, rejected, minimum_memory = 0, 0, None
+    accepted, flagged, rejected, minimum_memory = 0, 0, 0, None
     for path in cpu_records:
         for attempt in load(path.parent, path.name)["attempts"]:
-            clean += attempt["accepted"]
+            accepted += attempt["accepted"]
             rejected += not attempt["accepted"]
-            memory_values = [row["memory_mib"] for row in (*attempt.get("preflight", []), *attempt.get("samples", []))
+            samples = attempt.get("samples", [])
+            flagged += attempt["accepted"] and (any(row["reasons"] for row in samples)
+                                                or attempt.get("monitor_coverage") == "unavailable")
+            memory_values = [row["memory_mib"] for row in (*attempt.get("preflight", []), *samples)
                              if row["memory_mib"] is not None]
             if memory_values:
                 minimum_memory = min([*memory_values, minimum_memory] if minimum_memory is not None else memory_values)
-    atomic_json(directory / "cpu-activity.json", {"accepted_attempts": clean, "rejected_attempts": rejected,
+    atomic_json(directory / "cpu-activity.json", {"cpu_timing_mode": timing_mode, "accepted_attempts": accepted,
+                "accepted_attempts_with_resource_flags_or_missing_telemetry": flagged, "rejected_attempts": rejected,
                 "minimum_available_memory_mib": minimum_memory,
                 "records": [str(path.relative_to(directory)) for path in cpu_records]})
     cpus = ", ".join(map(str, manifest["identity"]["affinity"]))
     threshold = manifest["quality_relative_limit"]
-    lines = [f"# {manifest['identity']['model']} adaptive FFN experiment", "",
-             f"The {manifest['profile']} profile used CPUs {cpus} with "
-             f"{manifest['identity']['threads']} threads. CPU logs record {clean} accepted and {rejected} failed "
+    lines = [f"# {manifest['identity']['model']} adaptive FFN experiment", ""]
+    if allow_busy:
+        lines.extend((f"**Best-effort CPU timing.** {timing_note} CPU logs flagged resource activity or "
+                      f"missing telemetry in {flagged} accepted attempts.", ""))
+    lines += [f"The {manifest['profile']} profile used CPUs {cpus} with "
+             f"{manifest['identity']['threads']} threads. CPU logs record {accepted} accepted and {rejected} failed "
              "or rejected attempts. The selected affinity mask is shared with other VM users.", "",
              f"Calibration selected **k={policy['selected_k']}** with **{policy['feature']}**. "
              f"{search['selection_reason']}. The local relative L2 budget was {manifest['combined_error_budget']:.1%}. "
@@ -407,9 +419,8 @@ def render_plots(directory, manifest, search, adaptive, rows, cpu_records):
         for key, label in (("external_busy_fraction", "External CPU estimate"), ("steal_fraction", "Steal"),
                            ("sibling_busy_fraction", "Busiest unselected SMT sibling")):
             ax.plot(times, [100 * r[key] for r in samples], label=label)
-        cpu_ids = sorted(samples[0]["selected"])
-        ax.plot(times, [100 * statistics.mean(row["selected"][cpu]["busy"] for cpu in cpu_ids
-                                             if cpu in row["selected"]) if row["selected"] else math.nan
+        ax.plot(times, [100 * statistics.mean(cpu["busy"] for cpu in row["selected"].values())
+                        if row["selected"] else math.nan
                         for row in samples], label="Selected CPU activity")
         ax.set(xlabel="Elapsed seconds", ylabel="CPU activity (%)", title=path.stem)
         ax.legend()

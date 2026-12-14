@@ -230,6 +230,8 @@ def initialize(args):
     previous = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else None
     if args.results.is_dir() and previous is None and any(args.results.iterdir()):
         raise ValueError("Results directory already contains files. Use a new --results directory.")
+    if previous and previous.get("cpu_settings", {}).get("allow_busy", False) != args.allow_busy_cpus:
+        raise ValueError("CPU contention policy differs from this run. Use a new --results directory.")
     args.cpu_information = inventory()
     requested = cpu_list(args.cpu_list) if args.cpu_list else None
     if previous:
@@ -238,6 +240,8 @@ def initialize(args):
             raise ValueError("CPU override differs from the frozen allocation. Use a new --results directory.")
         requested = saved_cpus
     args.cpus, preflight = wait_for_allocation(args.cpu_information, args.cpu_settings, args.threads, requested)
+    if args.allow_busy_cpus:
+        log(f"Best-effort CPU timing on CPUs {', '.join(map(str, args.cpus))}. External load will be recorded.")
     args.splits = prompt_splits(PROFILES[args.profile], args.seed)
     args.corpus = corpus(args)
     runtime = identity(args, {"deployment": deployment["assets"]["deployment-q4.gguf"]["sha256"],
@@ -268,7 +272,8 @@ def initialize(args):
         raise ValueError("Results directory has a different experiment identity. Use a new --results directory.")
     cpu_path = args.results / "cpu-selection.json"
     if not cpu_path.exists():
-        atomic_json(cpu_path, {"selected": args.cpus, "information": args.cpu_information, "preflight": preflight})
+        atomic_json(cpu_path, {"selected": args.cpus, "information": args.cpu_information, "preflight": preflight,
+                              "allow_busy": args.allow_busy_cpus})
     atomic_json(manifest_path, args.manifest)
     (args.results / "lscpu.txt").write_text(hardware, encoding="utf-8")
     atomic_json(args.results / "variants.json", variants)
@@ -1112,6 +1117,8 @@ def parser():
     command.add_argument("--transition-tokens", type=int)
     command.add_argument("--min-phase-seconds", type=float, default=.75)
     command.add_argument("--cpu-list", help="explicit CPU list such as 2,4,8-11")
+    command.add_argument("--allow-busy-cpus", action="store_true",
+                         help="run with best-effort CPU timing and record contention without rejecting batches for it")
     command.add_argument("--cpu-sample-interval", type=float, default=.5)
     command.add_argument("--cpu-samples", type=int, default=4)
     command.add_argument("--cpu-wait-seconds", type=float, default=120)
@@ -1149,6 +1156,7 @@ def main():
         "samples", "wait_seconds", "max_idle_busy", "max_external", "max_steal", "min_memory_mib",
         "bad_intervals", "retries")}
     args.cpu_settings["interval"] = args.cpu_sample_interval
+    args.cpu_settings["allow_busy"] = args.allow_busy_cpus
     limit = args.max_relative_perplexity_increase
     if (not 1 <= args.threads <= min(64, len(os.sched_getaffinity(0))) or args.context < 256 or
             not 0 <= args.combined_error_budget <= 1 or not 1 <= args.validation_finalists <= len(KS) * len(FEATURES) or

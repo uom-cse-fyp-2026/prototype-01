@@ -62,6 +62,13 @@ The selection stage samples per-CPU activity across several intervals and record
 
 The default preflight uses four 0.5-second intervals, at most 20% busy time per selected CPU or SMT sibling, and at most 5% steal. During execution the monitor estimates external CPU usage by subtracting the native process's CPU ticks, including intentional contention threads, from selected-core activity. It records worker masks and scheduler wait. The default contamination rule requires three consecutive over-threshold intervals at a 10% external busy limit, or any observed worker affinity violation. Memory, steal, and busy unselected siblings can also invalidate a run. Rejection and up to two retries are recorded. All observation thresholds and waiting limits are CLI flags. CPU activity and thread accounting have interval and kernel tick granularity.
 
+On a shared VM, use `--allow-busy-cpus` for a best-effort run. The harness pins workers to a fixed set of permitted CPUs, prefers separate physical cores, and starts immediately. CPU load and memory telemetry remain available, and worker affinity still applies. The report labels timings as best-effort because concurrent VM activity can affect throughput and latency. The idle workload has no contention injected by the harness. Use a new results directory when changing this setting, and supply the same flag when resuming or benchmarking a best-effort calibration.
+
+```bash
+run="results/llm-multi/qwen3-0.6b-quick-best-effort-$(date -u +%Y%m%dT%H%M%SZ)"
+bash ./nm llm-multi quick --threads 8 --allow-busy-cpus --results "$run"
+```
+
 The full profile runs idle, controlled contention, and four equal-token phases of idle, contention, idle, and contention. Controlled workers run only on selected CPUs. Short prompts are repeated as needed to provide identical teacher-forced continuations across modes. The trace records phase start times, the observed hardware state, changes in precision, and latency. Set `--transition-tokens` and `--quality-tokens` high enough for the fastest mode to meet `--min-phase-seconds`. The default minimum is 0.75 seconds and the native hardware monitor samples approximately every 250 ms. Phase response estimates depend on the scheduler counters exposed by the VM. The harness records missing detections.
 
 ## Baselines and quality

@@ -155,6 +155,28 @@ class ExperimentCPU(unittest.TestCase):
         self.assertEqual(own["reasons"], [])
         self.assertEqual(external["reasons"], ["external_cpu"])
 
+    def test_best_effort_allocation_skips_preflight_and_respects_affinity(self):
+        information = dict(topology=self.topology, allowed=[0, 2, 3, 4])
+        settings = dict(self.settings, allow_busy=True)
+        with patch.object(cpu, "observations") as observations:
+            self.assertEqual(cpu.wait_for_allocation(information, settings, 3), ([0, 2, 4], []))
+            self.assertEqual(cpu.wait_for_allocation(information, settings, 4), ([0, 2, 3, 4], []))
+            self.assertEqual(cpu.wait_for_allocation(information, settings, 2, [2, 3]), ([2, 3], []))
+            with self.assertRaisesRegex(ValueError, "allowed affinity"):
+                cpu.wait_for_allocation(information, settings, 2, [1, 2])
+        observations.assert_not_called()
+
+    def test_best_effort_records_contention_and_still_enforces_worker_affinity(self):
+        strict = dict(self.settings, bad_intervals=3)
+        best_effort = dict(strict, allow_busy=True)
+        noisy = [{"reasons": ["external_cpu", "external_smt_sibling", "steal"]}] * 3
+        self.assertEqual(cpu.rejection_reason(noisy, False, strict), "resource_interference")
+        self.assertIsNone(cpu.rejection_reason(noisy, False, best_effort))
+        self.assertIsNone(cpu.rejection_reason([], True, best_effort))
+        self.assertEqual(cpu.rejection_reason([{"reasons": ["worker_affinity"]}], False, best_effort),
+                         "worker_affinity")
+        self.assertTrue(multi.parser().parse_args(["quick", "--allow-busy-cpus"]).allow_busy_cpus)
+
 
 class AllLayerModel(unittest.TestCase):
     model = assets.MODELS["qwen3-0.6b"]
